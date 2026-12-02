@@ -1,0 +1,1167 @@
+# EDU LEARN — FINAL MASTER DEVELOPMENT PROMPT
+
+Act as a senior full-stack software architect, UI/UX designer, database engineer, and security-focused developer.
+
+Your task is to build **EDU LEARN**, a complete, modern, professional educational platform.
+
+This is a real software project, not a static landing page or a UI-only demo.
+
+You must inspect the existing workspace before making changes. If the project already contains files or code, understand its structure and preserve useful existing work. Do not delete or overwrite working features without a clear reason.
+
+---
+
+# 1. CRITICAL PROJECT RULES
+
+These requirements are mandatory:
+
+1. The project must run locally on my computer using localhost.
+2. Do not deploy the project to Vercel, Netlify, or any other hosting service.
+3. Do not purchase or configure a domain.
+4. Do not require paid subscriptions, paid hosting, or paid APIs.
+5. Do not require a payment method or credit card to run the development environment.
+6. Do not implement FREE, PRO, MAX, or any other subscription plans at this stage.
+7. Do not implement subscription prices, subscription payments, or plan-based feature restrictions.
+8. All users can access the platform's available features without subscription restrictions.
+9. AI features must be displayed as "Coming Soon".
+10. Do not connect any AI API, use AI API keys, create fake AI responses, or simulate AI functionality.
+11. Do not create fake statistics, fake users, fake reviews, or fake financial transactions.
+12. Do not present unfinished features as completed.
+13. All main buttons, forms, navigation links, and available actions must work.
+14. Build real database functionality, authentication, permissions, and validation.
+15. Keep the architecture modular and extensible for future features.
+16. Explain any feature that cannot work locally without an external provider.
+17. Never introduce a paid dependency without asking for approval first.
+
+The goal is to build and test EDU LEARN locally with a starting budget of 0 EGP.
+
+---
+
+# 2. BRAND IDENTITY
+
+Platform name: EDU LEARN
+
+English slogan:
+"Learn. Build. Grow. Shape Your Future."
+
+Arabic slogan:
+"تعلّم. ابنِ. تطوّر. اصنع مستقبلك."
+
+Brand positioning:
+
+EDU LEARN is an all-in-one educational ecosystem for students, teachers, parents, and educational professionals.
+
+It combines:
+- Online courses.
+- Learning management.
+- Student and teacher dashboards.
+- Educational communities.
+- Live classrooms.
+- Interactive whiteboards.
+- Student projects.
+- Learning progress.
+- Achievements and XP.
+- Career development.
+- Educational tools.
+
+Logo:
+
+Use the supplied logo if available.
+
+Expected logo path:
+public/assets/edulearn-logo.png
+
+If the logo does not exist, create a clean temporary brand mark without pretending it is the official logo. Make the logo easy to replace later.
+
+Brand colors:
+
+- Deep Navy: #071A3D
+- Primary Blue: #1769FF
+- Electric Blue: #00A8FF
+- Purple: #7547E8
+- White: #FFFFFF
+- Light Background: #F5F8FF
+- Dark Background: #080F20
+
+Design direction:
+
+- Premium international EdTech design.
+- Professional and futuristic.
+- Modern typography.
+- Clean spacing and visual hierarchy.
+- Subtle glassmorphism.
+- Smooth animations.
+- Beautiful cards and dashboards.
+- Responsive layouts.
+- Light mode and dark mode.
+- Consistent design system.
+- Avoid excessive gradients and unnecessary visual effects.
+
+Use Cairo for Arabic and Inter for English where practical.
+
+---
+
+# 3. TECHNICAL STACK
+
+Use the following stack unless the existing project has a strong technical reason to retain an equivalent solution:
+
+Frontend:
+- React.
+- TypeScript.
+- Vite.
+- Tailwind CSS.
+- React Router.
+- Framer Motion.
+- Lucide React.
+
+Backend:
+- Local Supabase development environment using Docker and Supabase CLI.
+- PostgreSQL database.
+- Supabase Auth.
+- Supabase Storage.
+- Supabase Realtime where appropriate.
+- Supabase Edge Functions where appropriate and supported locally.
+
+Development:
+- Git.
+- VS Code.
+- Local environment variables.
+
+Everything must be configured for local development.
+
+Do not use Supabase hosted cloud services as a requirement for the local project.
+
+If Docker or Supabase CLI is not installed, explain exactly what needs to be installed. Do not silently switch to paid cloud services.
+
+Create:
+- README.md
+- .env.example
+- .gitignore
+- Database migrations.
+- Seed scripts containing only clearly labeled development data.
+- Clear installation and startup instructions.
+
+Never commit secrets or real credentials.
+
+---
+
+# 4. LOCALHOST CONFIGURATION
+
+The main application must run at:
+
+http://localhost:5173
+
+Configure the backend and local database using the official local Supabase development workflow.
+
+The README must explain:
+
+1. Required software.
+2. How to install dependencies.
+3. How to start Docker.
+4. How to start the local Supabase environment.
+5. How to apply database migrations.
+6. How to run the frontend.
+7. How to create the first development administrator safely.
+8. How to stop all local services.
+9. How to reset development data.
+
+Provide simple commands, preferably:
+
+npm install
+npx supabase start
+npx supabase db reset
+npm run dev
+
+Adjust commands to the actual project configuration and document them accurately.
+
+Do not claim that external users can access localhost over the internet.
+
+---
+
+# 5. LANGUAGES AND RESPONSIVENESS
+
+The platform must support:
+
+- Arabic as the default language.
+- English as a second language.
+- A working language switcher.
+- Full RTL support for Arabic.
+- Full LTR support for English.
+- Correct layout direction for navigation, forms, icons, tables, and dashboards.
+- Centralized translation files.
+- No hardcoded duplicated translations across components.
+
+The website must work on:
+- Desktop.
+- Laptop.
+- Tablet.
+- Mobile.
+
+---
+
+# 6. USER ROLES AND PERMISSIONS
+
+Implement these account types:
+
+1. Student.
+2. Teacher.
+3. Parent.
+4. Teaching Assistant.
+5. Admin.
+6. Super Admin.
+
+Each role must have its own dashboard and permissions.
+
+Important security rules:
+
+- Public registration must never allow users to select Admin or Super Admin.
+- Admin accounts must be created through a protected process.
+- Super Admin permissions must be restricted.
+- Teachers must be reviewed and approved before publishing courses.
+- Teaching Assistants must have explicitly assigned permissions.
+- Parents can only access information about children linked to their accounts.
+- Never rely only on frontend role checks.
+- Enforce authorization on the server and database using appropriate policies.
+
+Include account type labels such as:
+- Child.
+- Student.
+- Teacher.
+- Engineer.
+- Other educational professional.
+
+---
+
+# 7. PUBLIC WEBSITE
+
+Create these public pages:
+
+- Home.
+- Explore Courses.
+- Course Details.
+- Teachers.
+- About Us.
+- Contact Us.
+- FAQ.
+- Login.
+- Register.
+- Terms and Conditions.
+- Privacy Policy.
+
+Do not show subscription plans or subscription prices.
+
+Homepage sections:
+
+1. Responsive navigation bar.
+2. Hero section with the logo, slogan, and clear calls to action.
+3. Featured courses based on actual database records.
+4. Popular teachers based on real platform data.
+5. Platform introduction.
+6. AI feature showcase with Coming Soon labels.
+7. Edu Learn Live introduction.
+8. Student projects showcase.
+9. Smart Progress introduction.
+10. Career Roadmap introduction.
+11. How EDU LEARN works.
+12. FAQ.
+13. Footer.
+
+Do not invent testimonials or platform statistics.
+
+If there is no real content, show a professional empty state or clearly labeled sample development content.
+
+---
+
+# 8. AUTHENTICATION AND USER PROFILES
+
+Implement:
+
+- Registration.
+- Login.
+- Logout.
+- Password reset flow.
+- Session management.
+- Protected routes.
+- Role-based dashboards.
+- Profile editing.
+- Profile picture upload.
+- Optional biography.
+- Account type.
+- Join date.
+- Account settings.
+
+Use proper validation and helpful error messages.
+
+Do not expose private user information.
+
+---
+
+# 9. PROFILE PRIVACY SETTINGS
+
+Create a dedicated Privacy Settings page.
+
+Users should control:
+
+Profile photo visibility:
+- Everyone.
+- Friends only.
+- Only me.
+
+Biography visibility:
+- Everyone.
+- Friends only.
+- Only me.
+
+Friends list visibility:
+- Everyone.
+- Friends only.
+- Only me.
+
+Account type visibility:
+- Everyone.
+- Friends only.
+
+Online status:
+- Everyone.
+- Friends only.
+- Nobody.
+
+Last seen:
+- Everyone.
+- Friends only.
+- Nobody.
+
+Profile discoverability:
+- Discoverable.
+- Hidden.
+
+Friend requests:
+- Everyone.
+- Friends of friends.
+- Nobody.
+
+Requirements:
+
+- Use secure privacy defaults, especially for children and students.
+- Enforce settings in database queries and backend authorization.
+- Do not rely on frontend hiding alone.
+- Blocked users must not access restricted profile information.
+- Add a profile preview showing how other users see the account.
+- Allow users to update settings at any time.
+
+---
+
+# 10. COURSES MARKETPLACE
+
+Teachers can create courses with:
+
+- Title.
+- Description.
+- Thumbnail.
+- Category.
+- Difficulty level.
+- Language.
+- Price in EGP.
+- Course sections.
+- Lessons.
+- Videos.
+- Downloadable learning materials.
+- Optional free preview.
+- Optional quizzes.
+- Optional assignments.
+
+Course workflow:
+
+1. Teacher creates a course.
+2. Teacher saves it as a draft.
+3. Teacher submits it for review.
+4. Admin reviews the course.
+5. Admin approves or rejects it.
+6. Approved courses become publicly available.
+
+Student features:
+
+- Browse courses.
+- Search courses.
+- Filter by category and difficulty.
+- View course details.
+- Add courses to favorites.
+- Access enrolled courses.
+- Resume lessons.
+- Track completion.
+- View certificates when completion requirements are met.
+
+Course access model:
+
+- Individual course purchases are the intended future model.
+- No all-course monthly subscription.
+- Purchased course access should be permanent by default.
+- Do not implement real payments yet.
+- Do not claim that a course has been purchased unless a verified development workflow has recorded it.
+
+Use a video storage abstraction so a secure video provider can be added later.
+
+Do not expose unrestricted private video URLs.
+
+Do not store large video files directly in PostgreSQL.
+
+---
+
+# 11. PAYMENTS — FUTURE-READY, NOT ACTIVE
+
+Do not activate real payment processing.
+
+Prepare a clean payment architecture for future integration.
+
+Future requirements:
+
+- Individual course orders.
+- EGP currency.
+- Secure server-side order creation.
+- Payment verification.
+- Webhook verification.
+- Idempotency.
+- Payment history.
+- Refund requests.
+- Teacher commissions.
+- Teacher earnings.
+- Payout requests.
+- Financial audit ledger.
+
+For now:
+
+- Use a clearly labeled development payment adapter only if required for testing.
+- Never mark an order as paid based on a frontend button.
+- Never collect real card information.
+- Never connect a real payment gateway.
+- Do not generate fake financial records.
+- Clearly separate test data from production data.
+
+---
+
+# 12. AI FEATURES — COMING SOON ONLY
+
+AI implementation is postponed.
+
+Create attractive AI feature cards and Coming Soon states.
+
+Student AI features planned for the future:
+
+- AI Study Assistant.
+- Step-by-step explanations.
+- Lesson summaries.
+- AI Flashcard Generation.
+- Revision recommendations.
+- Language practice.
+- Learning recommendations.
+- Help based on authorized course materials.
+
+Teacher AI features planned for the future:
+
+- AI Teaching Copilot.
+- Lesson planning.
+- Quiz generation.
+- Lesson-to-video scripts.
+- Difficulty analysis.
+- Course organization.
+- Student progress insights.
+
+Rules:
+
+- No AI API integration.
+- No API keys.
+- No fake AI chat.
+- No simulated AI answers.
+- No fake AI-generated results.
+- Clicking an AI feature displays a friendly Coming Soon notice.
+- Keep future integration points organized and documented.
+
+---
+
+# 13. SMART FLASHCARDS
+
+This feature must work without AI.
+
+Students can:
+
+- Create decks.
+- Add cards manually.
+- Edit cards.
+- Delete cards.
+- Organize decks by subject or course.
+- Review cards.
+- Track review history.
+- Use a spaced repetition system.
+- View progress.
+
+AI-generated flashcards must remain Coming Soon.
+
+---
+
+# 14. SMART PROGRESS
+
+Implement real, transparent, non-AI progress analysis.
+
+Features:
+
+- Weekly reports.
+- Monthly reports.
+- Course progress.
+- Subject progress.
+- Completed lessons.
+- Quiz performance.
+- Strengths.
+- Areas needing improvement.
+- Revision suggestions.
+- Progress charts.
+- Historical records.
+
+Use actual platform data.
+
+Explain how each recommendation is calculated.
+
+Do not describe this feature as AI-powered.
+
+Parents can view appropriate reports for linked children, subject to permissions and privacy rules.
+
+---
+
+# 15. CAREER ROADMAP
+
+Create a rules-based career exploration tool.
+
+Possible paths:
+
+- Programming.
+- Engineering.
+- Design.
+- Languages.
+- Science.
+- Other educational fields.
+
+Each roadmap can include:
+
+- Skills.
+- Prerequisites.
+- Suggested courses.
+- Suggested projects.
+- Learning milestones.
+- Progress tracking.
+- Interest-based recommendations.
+
+Do not use AI APIs.
+
+Do not promise guaranteed jobs, salaries, or career outcomes.
+
+Make content age-appropriate.
+
+---
+
+# 16. EDU LEARN LIVE
+
+Build the architecture for real interactive classrooms.
+
+Planned features:
+
+- Audio.
+- Video.
+- Text chat.
+- Screen sharing.
+- Whiteboard.
+- Attendance.
+- Participant management.
+- Scheduled meetings.
+- Reconnection handling.
+- Secure room access.
+
+Requirements:
+
+- No subscription-based time or participant limits.
+- No FREE/PRO/MAX restrictions.
+- Use WebRTC or another appropriate open-source local-development approach.
+- Create a local signaling server if required.
+- Protect meeting rooms with authorization.
+- Handle disconnections and reconnect attempts.
+- Record attendance accurately.
+- Do not pretend that video calling works if the required media connection is not established.
+
+Important local limitation:
+
+Video calling and screen sharing may require network configuration, browser permissions, HTTPS in some environments, and STUN/TURN infrastructure for connections across different networks.
+
+Do not introduce a paid provider.
+
+If a feature cannot work reliably in the current local environment, implement the available local functionality and clearly document what remains dependent on external infrastructure.
+
+Recording must not be enabled without participant consent and appropriate access controls.
+
+---
+
+# 17. EDU WHITEBOARD
+
+Implement an interactive whiteboard with:
+
+- Drawing.
+- Shapes.
+- Text.
+- Color selection.
+- Eraser.
+- Undo.
+- Redo.
+- Multiple pages.
+- Save.
+- Reopen.
+- PDF export where technically possible.
+- Live classroom integration.
+
+Do not add subscription quotas or plan restrictions.
+
+Use real persistence for saved whiteboards.
+
+If real-time multi-user collaboration is supported locally, implement it using the local backend and test it.
+
+---
+
+# 18. STUDENT PROJECTS
+
+Students can:
+
+- Create projects.
+- Add a title.
+- Add a description.
+- Upload permitted images and files.
+- Select a category.
+- Choose public or private visibility.
+- Edit projects.
+- Delete projects.
+- Add projects to their portfolio.
+
+Other features:
+
+- Search projects.
+- Browse categories.
+- Teacher feedback.
+- Moderated likes.
+- Moderated comments.
+- Report inappropriate content.
+
+Apply file validation and upload limits.
+
+---
+
+# 19. XP, LEVELS, AND ACHIEVEMENTS
+
+XP must be available to all users without subscription restrictions.
+
+Students can earn XP for meaningful actions:
+
+- Completing lessons.
+- Completing courses.
+- Quizzes.
+- Educational projects.
+- Approved achievements.
+
+Include:
+
+- XP history.
+- Levels.
+- Badges.
+- Achievements.
+- Progress indicators.
+- Challenges where appropriate.
+
+Security:
+
+- Prevent duplicate XP rewards.
+- Validate rewards server-side.
+- Prevent users from changing their own XP.
+- Keep an auditable XP transaction history.
+
+---
+
+# 20. FRIENDS AND FRIENDSHIP CODES
+
+Every account receives a unique friendship code.
+
+Format:
+Exactly 3 English letters followed by 4 digits.
+
+Example:
+ABC1234
+
+Requirements:
+
+- Only the account owner can view their full code.
+- Users can regenerate their code.
+- Regenerating immediately invalidates the old code.
+- Codes are for adding friends only.
+- Codes must never be used as login credentials.
+- Store secure lookup hashes where appropriate.
+- Apply rate limits.
+- Never expose friendship codes in public profile queries or logs.
+
+Friend features:
+
+- Send friend request.
+- Accept request.
+- Reject request.
+- Cancel outgoing request.
+- Remove friend.
+- Block user.
+- Unblock user.
+- Report user.
+- Notifications.
+
+---
+
+# 21. MESSAGING AND CHAT
+
+Chat must be available to all users without subscription restrictions.
+
+Implement real one-to-one messaging between accepted friends.
+
+Features:
+
+- Conversation list.
+- Message history.
+- Message timestamps.
+- Unread message counts.
+- Pagination.
+- Read/delivered status where supported.
+- Notifications.
+- Realtime updates where possible.
+
+Safety:
+
+- Prevent spam.
+- Rate-limit message sending.
+- Allow blocking and reporting.
+- Protect private conversations.
+- Apply moderation only through authorized safety and reporting workflows.
+
+Implement Arabic and English profanity filtering.
+
+Requirements:
+
+- Support common spelling variations.
+- Mask recognized offensive terms with asterisks.
+- Allow Admin to manage the moderation dictionary.
+- Allow users to report messages.
+- Provide moderation review tools.
+- Avoid unnecessary false positives.
+
+---
+
+# 22. DASHBOARDS
+
+## Student Dashboard
+
+Include:
+
+- Enrolled courses.
+- Continue learning.
+- Course progress.
+- XP.
+- Achievements.
+- Upcoming live classes.
+- Flashcards.
+- Projects.
+- Certificates.
+- Friends.
+- Messages.
+- Notifications.
+- AI Coming Soon section.
+
+## Teacher Dashboard
+
+Include:
+
+- Course management.
+- Course creation.
+- Student management.
+- Course views.
+- Course ratings.
+- Sales information when real payment functionality is introduced.
+- Earnings and payout requests as future-ready sections.
+- Live classes.
+- Attendance.
+- AI Copilot Coming Soon.
+
+## Parent Dashboard
+
+Include:
+
+- Linked children.
+- Learning progress.
+- Reports.
+- Achievements.
+- Relevant notifications.
+- Privacy and permission controls.
+
+## Teaching Assistant Dashboard
+
+Include only the permissions assigned by the teacher or administrator.
+
+## Admin Dashboard
+
+Include:
+
+- User management.
+- Teacher approval.
+- Course approval.
+- Categories.
+- Reports and complaints.
+- Content moderation.
+- Support tickets.
+- Notifications.
+- Website content management.
+- Platform settings.
+- Future payment administration sections.
+
+## Super Admin Dashboard
+
+Include:
+
+- Admin accounts.
+- Roles and permissions.
+- System configuration.
+- Security settings.
+- Provider configuration.
+- Audit logs.
+
+Never expose Super Admin operations to ordinary administrators.
+
+---
+
+# 23. ADMIN CMS
+
+Create a content management system that allows authorized administrators to update the website without editing source code.
+
+Manage:
+
+- Website name.
+- Logo.
+- Colors.
+- Fonts.
+- Navigation.
+- Footer.
+- Page content.
+- Arabic and English text.
+- Banners.
+- Images.
+- Icons.
+- Buttons.
+- Links.
+- Homepage sections.
+- Section order.
+- FAQ.
+- Help content.
+- Notifications.
+- Legal pages.
+- Theme settings.
+
+CMS workflow:
+
+- Draft.
+- Preview.
+- Publish.
+- Revision history.
+- Rollback.
+
+Do not allow arbitrary unsafe JavaScript or HTML injection.
+
+---
+
+# 24. SECURITY AND CHILD PROTECTION
+
+Security is a core requirement.
+
+Implement:
+
+- Secure authentication.
+- Database Row Level Security.
+- Server-side authorization.
+- Input validation.
+- Rate limiting.
+- Secure file uploads.
+- Private storage.
+- Protected admin routes.
+- Audit logs.
+- Safe error handling.
+- Protection against unauthorized data access.
+- Protection against common web vulnerabilities.
+
+Child protection:
+
+- Minimize personal data collection.
+- Use age-appropriate privacy defaults.
+- Support guardian consent where required.
+- Provide blocking and reporting.
+- Do not expose private contact information.
+- Keep moderation and safety workflows available.
+- Avoid publicly exposing children's personal information.
+
+Do not claim legal compliance without proper review.
+
+---
+
+# 25. DATABASE DESIGN
+
+Create normalized PostgreSQL tables and appropriate relationships.
+
+Potential tables include:
+
+- profiles
+- user_roles
+- role_permissions
+- parent_child_relationships
+- privacy_settings
+- friendship_codes
+- friend_requests
+- friendships
+- blocked_users
+- conversations
+- conversation_members
+- messages
+- message_reports
+- courses
+- course_sections
+- lessons
+- enrollments
+- lesson_progress
+- quizzes
+- quiz_questions
+- quiz_attempts
+- assignments
+- assignment_submissions
+- certificates
+- course_reviews
+- categories
+- favorites
+- orders
+- order_items
+- payments
+- refunds
+- commissions
+- teacher_earnings
+- payout_requests
+- financial_ledger
+- live_meetings
+- meeting_participants
+- meeting_attendance
+- meeting_recordings
+- whiteboards
+- whiteboard_sessions
+- xp_transactions
+- achievements
+- student_achievements
+- progress_reports
+- projects
+- project_comments
+- project_likes
+- flashcard_decks
+- flashcards
+- flashcard_reviews
+- career_roadmaps
+- career_skills
+- notifications
+- support_tickets
+- moderation_dictionary
+- moderation_reports
+- platform_settings
+- cms_pages
+- cms_revisions
+- audit_logs
+
+Important:
+
+- Do not create unused tables just to match this list.
+- Build incrementally.
+- Add appropriate indexes and foreign keys.
+- Add migrations.
+- Add RLS policies.
+- Validate all permissions.
+- Avoid duplicate or inconsistent data.
+- Use transactions for sensitive operations.
+
+---
+
+# 26. IMPLEMENTATION ROADMAP
+
+Do not attempt to generate the entire application in one uncontrolled code dump.
+
+Work in phases.
+
+## Phase 1 — Foundation and Design
+
+- Inspect the workspace.
+- Set up React and TypeScript.
+- Configure Tailwind.
+- Create the design system.
+- Create the responsive public website.
+- Implement Arabic and English.
+- Implement RTL and LTR.
+- Add theme switching.
+- Create reusable components.
+- Add loading and empty states.
+
+## Phase 2 — Local Backend and Authentication
+
+- Configure Docker and local Supabase.
+- Create database migrations.
+- Implement authentication.
+- Implement profiles.
+- Implement roles.
+- Implement RLS.
+- Create protected dashboards.
+
+## Phase 3 — Learning System
+
+- Courses.
+- Course sections.
+- Lessons.
+- Teacher course creation.
+- Course approval.
+- Student enrollment.
+- Progress tracking.
+- Quizzes and assignments.
+
+## Phase 4 — Community
+
+- Privacy settings.
+- Friendship codes.
+- Friend requests.
+- Friends.
+- Blocking and reporting.
+- Real-time chat.
+- Notifications.
+- Moderation.
+
+## Phase 5 — Learning Tools
+
+- XP.
+- Achievements.
+- Smart Progress.
+- Edu Projects.
+- Manual Smart Flashcards.
+- Career Roadmap.
+
+## Phase 6 — Live and Whiteboard
+
+- Local live classroom architecture.
+- WebRTC where supported.
+- Local signaling.
+- Screen sharing.
+- Whiteboard.
+- Attendance.
+- Save and reopen whiteboards.
+
+## Phase 7 — Administration
+
+- Admin dashboard.
+- Super Admin permissions.
+- CMS.
+- Moderation.
+- Audit logs.
+- Reports.
+- Support management.
+
+## Phase 8 — Future-Ready Integrations
+
+- Payment adapter in development mode only.
+- Future video provider abstraction.
+- Future AI integration points without activating AI.
+- Clear documentation for features requiring external services.
+
+## Phase 9 — Testing and Final Review
+
+- Test all routes.
+- Test registration and login.
+- Test all user roles.
+- Test database permissions.
+- Test privacy rules.
+- Test forms.
+- Test uploads.
+- Test chat.
+- Test responsive layouts.
+- Test Arabic and English.
+- Test dark and light modes.
+- Fix all important console errors.
+- Fix broken buttons and navigation.
+- Test database migrations.
+- Verify local startup instructions.
+
+---
+
+# 27. CODE QUALITY REQUIREMENTS
+
+Use:
+
+- Modular architecture.
+- Reusable components.
+- Strong TypeScript types.
+- Clear naming.
+- Separation of UI, business logic, and database services.
+- Form validation.
+- Error boundaries.
+- Loading states.
+- Empty states.
+- Accessible controls.
+- Consistent notifications.
+- Clean responsive layouts.
+
+Avoid:
+
+- Giant components.
+- Duplicated code.
+- Hardcoded user data.
+- Fake functionality.
+- Placeholder buttons that do nothing.
+- Exposing secrets.
+- Unnecessary dependencies.
+- Unused database tables.
+- Unnecessary paid services.
+
+---
+
+# 28. REQUIRED FINAL DELIVERABLES
+
+At the end of each phase:
+
+1. Summarize what was implemented.
+2. List the files created or changed.
+3. Explain how to run the project.
+4. List any required local installations.
+5. List unfinished features honestly.
+6. Report important bugs or limitations.
+7. Explain how to test the completed features.
+
+The final project must include a clear README with exact local setup commands.
+
+Do not claim that the project is complete if important features are still missing.
+
+---
+
+# 29. FIRST ACTION
+
+Start by inspecting the current workspace and reporting:
+
+- Existing project structure.
+- Existing technologies.
+- Existing features.
+- Missing requirements.
+- Potential technical problems.
+- Recommended implementation order.
+
+Then begin Phase 1.
+
+Do not skip inspection.
+
+Do not deploy.
+
+Do not purchase anything.
+
+Do not activate paid services.
+
+Build EDU LEARN locally, professionally, securely, and incrementally.
+
+**The most important objective: a real, working, well-designed educational platform that I can develop and test on my own computer without paying for subscriptions or hosting at this stage.**

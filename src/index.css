@@ -1,0 +1,154 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --edu-navy: #071A3D;
+    --edu-blue: #1769FF;
+    --edu-electric: #00A8FF;
+    --edu-purple: #7547E8;
+    --edu-bg-light: #F5F8FF;
+    --edu-bg-dark: #080F20;
+    --edu-font-ar: "Cairo";
+    --edu-font-en: "Plus Jakarta Sans";
+    --scrollbar-track: #EEF3FF;
+    --scrollbar-thumb: rgba(23, 105, 255, 0.34);
+    --scrollbar-thumb-hover: rgba(23, 105, 255, 0.68);
+    --scrollbar-thumb-active: #1769FF;
+  }
+
+  .dark {
+    --scrollbar-track: #0B152C;
+    --scrollbar-thumb: rgba(0, 168, 255, 0.32);
+    --scrollbar-thumb-hover: rgba(0, 168, 255, 0.65);
+    --scrollbar-thumb-active: #00A8FF;
+  }
+
+  html {
+    font-family: var(--edu-font-ar), "Cairo", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  html[lang="en"] {
+    font-family: var(--edu-font-en), "Plus Jakarta Sans", "Cairo", system-ui, -apple-system, sans-serif;
+  }
+
+  /* Visually hide scrollbars across all scrollable containers while keeping wheel/touch/keyboard scrolling responsive */
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+}
+
+/* Modern Classic Mouse Cursor Layer (Fine pointer devices only; preserves native text selection I-beam) */
+@media (hover: hover) and (pointer: fine) {
+  .edu-cursor-ring,
+  .edu-cursor-dot {
+    position: fixed;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    z-index: 9999;
+    will-change: transform, opacity, width, height;
+    transition:
+      opacity 180ms ease,
+      width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 200ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 180ms ease,
+      background-color 180ms ease;
+  }
+
+  .edu-cursor-ring {
+    width: 28px;
+    height: 28px;
+    margin-left: -14px;
+    margin-top: -14px;
+    border-radius: 9999px;
+    border: 1.5px solid color-mix(in srgb, var(--edu-blue) 55%, transparent);
+    background-color: color-mix(in srgb, var(--edu-blue) 5%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, #ffffff 30%, transparent);
+  }
+
+  .dark .edu-cursor-ring {
+    border-color: color-mix(in srgb, var(--edu-electric) 60%, transparent);
+    background-color: color-mix(in srgb, var(--edu-electric) 7%, transparent);
+    box-shadow: 0 0 12px color-mix(in srgb, var(--edu-electric) 15%, transparent);
+  }
+
+  .edu-cursor-ring.is-hover {
+    width: 40px;
+    height: 40px;
+    margin-left: -20px;
+    margin-top: -20px;
+    border-color: var(--edu-blue);
+    background-color: color-mix(in srgb, var(--edu-blue) 10%, transparent);
+  }
+
+  .dark .edu-cursor-ring.is-hover {
+    border-color: var(--edu-electric);
+    background-color: color-mix(in srgb, var(--edu-electric) 14%, transparent);
+  }
+
+  .edu-cursor-ring.is-pressed {
+    width: 22px;
+    height: 22px;
+    margin-left: -11px;
+    margin-top: -11px;
+    background-color: color-mix(in srgb, var(--edu-blue) 18%, transparent);
+  }
+
+  .edu-cursor-dot {
+    width: 5px;
+    height: 5px;
+    margin-left: -2.5px;
+    margin-top: -2.5px;
+    border-radius: 9999px;
+    background-color: var(--edu-navy);
+  }
+
+  .dark .edu-cursor-dot {
+    background-color: #ffffff;
+  }
+
+  .edu-cursor-dot.is-hover {
+    background-color: var(--edu-blue);
+  }
+
+  .dark .edu-cursor-dot.is-hover {
+    background-color: var(--edu-electric);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .edu-cursor-ring,
+  .edu-cursor-dot {
+    display: none !important;
+  }
+}
