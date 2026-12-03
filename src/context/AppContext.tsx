@@ -1,7 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { apiFetch, setAuthToken } from '../lib/api';
+import {
+  ApiError,
+  apiFetch,
+  configureApiAuthHandlers,
+  getAuthToken,
+  getFriendlyClientError,
+  setAuthToken,
+} from '../lib/api';
 import { getSupabaseClient } from '../lib/supabaseClient';
 import { translations } from '../i18n/translations';
+import { classifySupabaseGetUserError, isJwtExpiringSoon } from '../shared/authHelpers';
+import { classifyRawError, isSensitiveOrTechnicalText } from '../shared/errorCatalog';
 import type {
   AnnouncementBanner,
   Language,
@@ -31,7 +40,9 @@ export interface AuthUser {
 export interface ToastItem {
   id: string;
   type: 'info' | 'success' | 'error';
+  title?: string;
   message: string;
+  hint?: string;
 }
 
 export interface CmsSiteConfig {
@@ -93,11 +104,11 @@ interface AppContextValue {
   authReady: boolean;
   isPasswordRecovery: boolean;
   clearPasswordRecovery: () => void;
-  loginSuccess: (token: string, user: AuthUser, refreshToken?: string | null) => void;
+  loginSuccess: (token: string, user: AuthUser, refreshToken?: string | null) => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   toasts: ToastItem[];
-  notify: (message: string, type?: ToastItem['type']) => void;
+  notify: (messageOrError: unknown, type?: ToastItem['type'], hint?: string) => void;
   dismissToast: (id: string) => void;
   wsSocket: WebSocket | null;
   wsConnected: boolean;
@@ -160,6 +171,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const listenersRef = useRef<Set<(event: string, payload: unknown) => void>>(new Set());
+  const userRef = useRef<AuthUser | null>(null);
+  const loginInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef<Promise<{
+    token: string | null;
+    reason?: 'expired' | 'network' | 'service_error';
+  }> | null>(null);
+  const authBroadcastRef = useRef<BroadcastChannel | null>(null);
+
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
 
   const setLang = useCallback((nextLang: Language) => {
     setLangState(nextLang);
@@ -185,13 +207,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   }, []);
 
-  const notify = useCallback((message: string, type: ToastItem['type'] = 'info') => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-1), { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3400);
-  }, []);
+  const notify = useCallback(
+    (messageOrError: unknown, type: ToastItem['type'] = 'info', explicitHint?: string) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      let title: string | undefined;
+      let message = '';
+      let hint = explicitHint;
+
+      if (typeof messageOrError === 'string') {
+        const trimmed = messageOrError.trim();
+        if (type === 'error') {
+          const classified = classifyRawError(trimmed);
+          if (classified.code !== 'UNKNOWN_ERROR' || isSensitiveOrTechnicalText(trimmed) || !trimmed) {
+            const resolved = getFriendlyClientError(trimmed, lang);
+            title = resolved.title;
+            message = resolved.message;
+            hint = explicitHint || resolved.hint || undefined;
+          } else {
+            message = trimmed;
+          }
+        } else {
+          message = isSensitiveOrTechnicalText(trimmed)
+            ? getFriendlyClientError(trimmed, lang).message
+            : trimmed;
+        }
+      } else {
+        const resolved = getFriendlyClientError(messageOrError, lang);
+        title = resolved.title;
+        message = resolved.message;
+        hint = explicitHint || resolved.hint || undefined;
+      }
+
+      const resolvedType: ToastItem['type'] =
+        type === 'info' && messageOrError instanceof Error ? 'error' : type;
+
+      setToasts((prev) => [...prev.slice(-2), { id, type: resolvedType, title, message, hint }]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, resolvedType === 'error' ? 5800 : 3500);
+    },
+    [lang]
+  );
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((item) => item.id !== id));
@@ -269,7 +325,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         });
       }
     } catch {
-      // Ignore transient load error
+      // Ignore transient public CMS background refresh failure
     }
   }, []);
 
@@ -277,53 +333,328 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     refreshCms();
   }, [refreshCms]);
 
-  // Restore & synchronize Supabase Auth session cleanly on mount
-  useEffect(() => {
-    const supabase = getSupabaseClient();
-    if (!supabase) {
-      setAuthReady(true);
-      return;
+  const clearLocalSessionState = useCallback(() => {
+    setAuthToken(null);
+    setToken(null);
+    setUser(null);
+    try {
+      localStorage.removeItem('edulearn_local_token');
+    } catch {
+      // ignore storage access issues
+    }
+  }, []);
+
+  const refreshAccessToken = useCallback(async (): Promise<{
+    token: string | null;
+    reason?: 'expired' | 'network' | 'service_error';
+  }> => {
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
 
+    const runner = (async (): Promise<{
+      token: string | null;
+      reason?: 'expired' | 'network' | 'service_error';
+    }> => {
+      const supabase = getSupabaseClient();
+      if (!supabase) {
+        return { token: null, reason: 'expired' };
+      }
+
+      try {
+        const { data, error } = await supabase.auth.refreshSession();
+        if (!error && data?.session?.access_token) {
+          setAuthToken(data.session.access_token);
+          setToken(data.session.access_token);
+          return { token: data.session.access_token };
+        }
+
+        if (error) {
+          const kind = classifySupabaseGetUserError(error);
+          if (kind === 'service_error') {
+            return { token: null, reason: 'service_error' };
+          }
+        }
+
+        // Fallback: if browser storage has a refresh token that couldn't auto-refresh client-side,
+        // check via /api/auth/refresh once.
+        const { data: sessData } = await supabase.auth.getSession();
+        const storedRefresh = sessData.session?.refresh_token;
+        if (storedRefresh) {
+          try {
+            const srv = await apiFetch<{ token: string; refreshToken?: string; user?: AuthUser }>('/api/auth/refresh', {
+              method: 'POST',
+              body: JSON.stringify({ refreshToken: storedRefresh }),
+            });
+            if (srv.token) {
+              setAuthToken(srv.token);
+              setToken(srv.token);
+              if (srv.user) setUser(srv.user);
+              if (srv.refreshToken) {
+                await supabase.auth
+                  .setSession({ access_token: srv.token, refresh_token: srv.refreshToken })
+                  .catch(() => {});
+              }
+              return { token: srv.token };
+            }
+          } catch (srvErr) {
+            if (srvErr instanceof ApiError && (srvErr.status === 0 || srvErr.status >= 500)) {
+              return { token: null, reason: 'service_error' };
+            }
+          }
+        }
+
+        return { token: null, reason: 'expired' };
+      } catch (err) {
+        const classified = classifyRawError(err);
+        if (classified.code === 'NETWORK_ERROR' || classified.code === 'TIMEOUT_ERROR') {
+          return { token: null, reason: 'network' };
+        }
+        return { token: null, reason: 'service_error' };
+      }
+    })();
+
+    refreshInFlightRef.current = runner;
+    try {
+      return await runner;
+    } finally {
+      if (refreshInFlightRef.current === runner) {
+        refreshInFlightRef.current = null;
+      }
+    }
+  }, []);
+
+  const ensureValidToken = useCallback(async (): Promise<string | null> => {
+    const currentMem = getAuthToken();
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      return currentMem;
+    }
+
+    if (currentMem && !isJwtExpiringSoon(currentMem, 30)) {
+      return currentMem;
+    }
+
+    try {
+      const { data } = await supabase.auth.getSession();
+      const sessionToken = data.session?.access_token || null;
+      if (sessionToken) {
+        if (!isJwtExpiringSoon(sessionToken, 30)) {
+          if (sessionToken !== currentMem) {
+            setAuthToken(sessionToken);
+            setToken(sessionToken);
+          }
+          return sessionToken;
+        }
+        const refreshed = await refreshAccessToken();
+        if (refreshed.token) return refreshed.token;
+        if (refreshed.reason === 'service_error' || refreshed.reason === 'network') {
+          return sessionToken;
+        }
+        return null;
+      }
+    } catch {
+      // Fallback to in-memory token if getSession fails transiently
+    }
+
+    return currentMem;
+  }, [refreshAccessToken]);
+
+  const handleSessionExpired = useCallback(() => {
+    if (!userRef.current && !getAuthToken()) return;
+    clearLocalSessionState();
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      void supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    }
+    try {
+      authBroadcastRef.current?.postMessage({ type: 'LOGOUT' });
+    } catch {
+      // ignore
+    }
+  }, [clearLocalSessionState]);
+
+  useEffect(() => {
+    configureApiAuthHandlers({
+      ensureValidToken,
+      refreshAccessToken,
+      onSessionExpired: handleSessionExpired,
+    });
+  }, [ensureValidToken, refreshAccessToken, handleSessionExpired]);
+
+  const hydrateUserFromApi = useCallback(
+    async (mountedCheck: () => boolean) => {
+      try {
+        const me = await apiFetch<{ user: AuthUser }>('/api/auth/me');
+        if (mountedCheck()) {
+          setUser(me.user);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          if (mountedCheck()) {
+            clearLocalSessionState();
+          }
+        }
+        // Keep session intact on transient 5xx/network errors
+      }
+    },
+    [clearLocalSessionState]
+  );
+
+  // Restore & synchronize Supabase Auth session cleanly on mount & across tabs
+  useEffect(() => {
+    const supabase = getSupabaseClient();
     let mounted = true;
-    supabase.auth.getSession().then(async ({ data }) => {
+    const isMounted = () => mounted;
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const bc = new BroadcastChannel('edulearn-auth');
+        authBroadcastRef.current = bc;
+        bc.onmessage = async (evt) => {
+          if (!mounted) return;
+          const payload = evt.data as { type?: string } | null;
+          if (payload?.type === 'LOGOUT') {
+            clearLocalSessionState();
+          } else if (payload?.type === 'LOGIN') {
+            if (supabase) {
+              const { data } = await supabase.auth.getSession();
+              if (data.session?.access_token) {
+                setAuthToken(data.session.access_token);
+                setToken(data.session.access_token);
+                await hydrateUserFromApi(isMounted);
+              }
+            } else {
+              const localTok = localStorage.getItem('edulearn_local_token');
+              if (localTok) {
+                setAuthToken(localTok);
+                setToken(localTok);
+                await hydrateUserFromApi(isMounted);
+              }
+            }
+          }
+        };
+      } catch {
+        // BroadcastChannel optional
+      }
+    }
+
+    const onStorageSync = (e: StorageEvent) => {
       if (!mounted) return;
-      const accessToken = data.session?.access_token;
-      if (accessToken) {
-        setAuthToken(accessToken);
-        setToken(accessToken);
-        try {
-          const me = await apiFetch<{ user: AuthUser }>('/api/auth/me');
-          if (mounted) setUser(me.user);
-        } catch {
-          setAuthToken(null);
-          setToken(null);
-          if (mounted) setUser(null);
+      if (e.key === 'edulearn_local_token') {
+        if (!e.newValue) {
+          clearLocalSessionState();
+        } else {
+          setAuthToken(e.newValue);
+          setToken(e.newValue);
+          void hydrateUserFromApi(isMounted);
+        }
+        return;
+      }
+      if (e.key && /^sb-.*-auth-token$/.test(e.key)) {
+        if (!e.newValue) {
+          clearLocalSessionState();
+        } else if (supabase && !userRef.current) {
+          void supabase.auth.getSession().then(async ({ data }) => {
+            if (!mounted) return;
+            if (data.session?.access_token) {
+              setAuthToken(data.session.access_token);
+              setToken(data.session.access_token);
+              await hydrateUserFromApi(isMounted);
+            }
+          });
         }
       }
-      if (mounted) setAuthReady(true);
-    });
+    };
+    window.addEventListener('storage', onStorageSync);
+
+    if (!supabase) {
+      let localTok: string | null = null;
+      try {
+        localTok = localStorage.getItem('edulearn_local_token');
+      } catch {
+        localTok = null;
+      }
+      if (localTok) {
+        setAuthToken(localTok);
+        setToken(localTok);
+        void hydrateUserFromApi(isMounted).finally(() => {
+          if (mounted) setAuthReady(true);
+        });
+      } else {
+        setAuthReady(true);
+      }
+      return () => {
+        mounted = false;
+        window.removeEventListener('storage', onStorageSync);
+        authBroadcastRef.current?.close();
+        authBroadcastRef.current = null;
+      };
+    }
+
+    (async () => {
+      try {
+        const { data } = await supabase.auth.getSession();
+        if (!mounted) return;
+        let accessToken = data.session?.access_token || null;
+        if (accessToken) {
+          if (isJwtExpiringSoon(accessToken, 30)) {
+            const refreshed = await refreshAccessToken();
+            if (refreshed.token) {
+              accessToken = refreshed.token;
+            } else if (refreshed.reason === 'expired') {
+              clearLocalSessionState();
+              accessToken = null;
+            }
+          }
+          if (accessToken && mounted) {
+            setAuthToken(accessToken);
+            setToken(accessToken);
+            await hydrateUserFromApi(isMounted);
+          }
+        } else {
+          let localTok: string | null = null;
+          try {
+            localTok = localStorage.getItem('edulearn_local_token');
+          } catch {
+            localTok = null;
+          }
+          if (localTok && mounted) {
+            setAuthToken(localTok);
+            setToken(localTok);
+            await hydrateUserFromApi(isMounted);
+          }
+        }
+      } finally {
+        if (mounted) setAuthReady(true);
+      }
+    })();
 
     const { data: sub } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!mounted) return;
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       }
-      if (event === 'SIGNED_OUT' || !session?.access_token) {
-        setAuthToken(null);
-        setToken(null);
-        setUser(null);
+      if (event === 'SIGNED_OUT') {
+        clearLocalSessionState();
         return;
       }
-      if (session?.access_token) {
-        setAuthToken(session.access_token);
-        setToken(session.access_token);
-        try {
-          const me = await apiFetch<{ user: AuthUser }>('/api/auth/me');
-          if (mounted) setUser(me.user);
-        } catch {
-          // ignore if profile pending
-        }
+      if (event === 'INITIAL_SESSION' && !session) {
+        return;
+      }
+      if (!session?.access_token) {
+        return;
+      }
+
+      setAuthToken(session.access_token);
+      setToken(session.access_token);
+
+      if (event === 'TOKEN_REFRESHED') {
+        return;
+      }
+
+      if (!loginInFlightRef.current && (!userRef.current || userRef.current.id !== session.user?.id || event === 'USER_UPDATED')) {
+        await hydrateUserFromApi(isMounted);
       }
     });
 
@@ -339,32 +670,60 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       mounted = false;
+      window.removeEventListener('storage', onStorageSync);
+      authBroadcastRef.current?.close();
+      authBroadcastRef.current = null;
       sub.subscription.unsubscribe();
       void supabase.removeChannel(channel);
     };
-  }, [refreshCms]);
+  }, [refreshCms, clearLocalSessionState, hydrateUserFromApi, refreshAccessToken]);
 
-  const loginSuccess = useCallback((newToken: string, newUser: AuthUser, refreshToken?: string | null) => {
-    setAuthToken(newToken);
-    setToken(newToken);
-    setUser(newUser);
-    const supabase = getSupabaseClient();
-    if (supabase && newToken && refreshToken) {
-      void supabase.auth.setSession({ access_token: newToken, refresh_token: refreshToken });
+  const loginSuccess = useCallback(async (newToken: string, newUser: AuthUser, refreshToken?: string | null) => {
+    loginInFlightRef.current = true;
+    try {
+      setAuthToken(newToken);
+      setToken(newToken);
+      setUser(newUser);
+      setAuthReady(true);
+      const supabase = getSupabaseClient();
+      if (supabase && newToken && refreshToken) {
+        const { data, error } = await supabase.auth.setSession({
+          access_token: newToken,
+          refresh_token: refreshToken,
+        });
+        if (!error && data?.session?.access_token) {
+          setAuthToken(data.session.access_token);
+          setToken(data.session.access_token);
+        }
+      } else if (newToken) {
+        try {
+          localStorage.setItem('edulearn_local_token', newToken);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        authBroadcastRef.current?.postMessage({ type: 'LOGIN', userId: newUser.id });
+      } catch {
+        // ignore
+      }
+    } finally {
+      loginInFlightRef.current = false;
     }
   }, []);
 
   const refreshUser = useCallback(async () => {
-    if (!token) return;
+    const activeTok = await ensureValidToken();
+    if (!activeTok) return;
     try {
       const res = await apiFetch<{ user: AuthUser }>('/api/auth/me');
       setUser(res.user);
-    } catch {
-      setAuthToken(null);
-      setToken(null);
-      setUser(null);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearLocalSessionState();
+      }
     }
-  }, [token]);
+  }, [ensureValidToken, clearLocalSessionState]);
 
   const logout = useCallback(async () => {
     try {
@@ -376,14 +735,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (supabase) {
       await supabase.auth.signOut().catch(() => {});
     }
-    setAuthToken(null);
-    setToken(null);
-    setUser(null);
+    clearLocalSessionState();
+    try {
+      authBroadcastRef.current?.postMessage({ type: 'LOGOUT' });
+    } catch {
+      // ignore
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
-  }, []);
+  }, [clearLocalSessionState]);
 
   // Real WebSocket lifecycle bound to authenticated token
   useEffect(() => {

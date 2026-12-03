@@ -6,6 +6,8 @@ import { getSupabaseAdmin } from '../supabase';
 import { requireAuth, requireRoles, recordAuditLog, type AuthedRequest } from '../auth';
 import { asyncHandler } from '../asyncHandler';
 import { broadcastServerEvent } from '../ws';
+import { handleRouteError, logServerError, sendSmartError, sendZodValidationError } from '../errorHandler';
+import { isUuid } from '../../shared/authHelpers';
 
 export const superAdminEducationRouter = Router();
 superAdminEducationRouter.use(requireAuth, requireRoles('super_admin'));
@@ -13,13 +15,16 @@ superAdminEducationRouter.use(requireAuth, requireRoles('super_admin'));
 async function saveEducationRevision(entityType: string, entityId: string, snapshot: unknown, editedBy: string): Promise<void> {
   const admin = getSupabaseAdmin();
   if (admin) {
-    await admin.from('content_revisions').insert({
+    const { error } = await admin.from('content_revisions').insert({
       entity_type: entityType,
       entity_id: entityId,
       snapshot_json: snapshot,
       edited_by: editedBy,
       created_at: new Date().toISOString(),
     });
+    if (error) {
+      logServerError('superAdmin:saveEducationRevision', error, undefined, 'warn');
+    }
     return;
   }
   db.prepare(
@@ -53,6 +58,12 @@ superAdminEducationRouter.get(
           .eq('teacher_status', 'pending')
           .is('deleted_at', null),
       ]);
+
+      const firstErr = catRes.error || coursesRes.error || pathsRes.error || reviewsRes.error || pendingTeachersRes.error;
+      if (firstErr) {
+        handleRouteError(res, 'superAdmin:education:overview', firstErr, 'DB_READ_FAILED');
+        return;
+      }
 
       const courses = (coursesRes.data || []).map((c: Record<string, unknown>) => ({
         ...c,
@@ -125,7 +136,7 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid category payload (slug lowercase letters/numbers/hyphens)' });
+      sendZodValidationError(res, parsed.error, 'INVALID_SLUG');
       return;
     }
     const id = `cat-${randomUUID().slice(0, 8)}`;
@@ -143,7 +154,7 @@ superAdminEducationRouter.post(
         is_active: true,
       });
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:categories:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'category_created', 'category', d.slug);
@@ -175,13 +186,17 @@ superAdminEducationRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid category update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('categories')
         .update({
           name_ar: d.nameAr.trim(),
@@ -193,6 +208,10 @@ superAdminEducationRouter.put(
           is_active: d.isActive,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:categories:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(`
         UPDATE categories SET name_ar = ?, name_en = ?, description_ar = ?, description_en = ?, icon_name = ?, sort_order = ?, is_active = ? WHERE id = ?
@@ -210,7 +229,15 @@ superAdminEducationRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('categories').update({ deleted_at: now, is_active: false }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('categories').update({ deleted_at: now, is_active: false }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:categories:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE categories SET deleted_at = ?, is_active = 0 WHERE id = ?').run(now, req.params.id);
     }
@@ -225,7 +252,15 @@ superAdminEducationRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('categories').update({ deleted_at: null, is_active: true }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('categories').update({ deleted_at: null, is_active: true }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:categories:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE categories SET deleted_at = NULL, is_active = 1 WHERE id = ?').run(req.params.id);
     }
@@ -254,7 +289,7 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid course details', details: parsed.error.flatten() });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
@@ -266,6 +301,13 @@ superAdminEducationRouter.post(
 
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(d.categoryId)) {
+        sendSmartError(res, 400, 'VALIDATION_ERROR', {
+          overrideAr: 'يرجى اختيار تصنيف صالح للدورة.',
+          overrideEn: 'Please select a valid category for the course.',
+        });
+        return;
+      }
       const { error } = await admin.from('courses').insert({
         id: courseId,
         teacher_id: ownerId,
@@ -286,19 +328,32 @@ superAdminEducationRouter.post(
         updated_at: now,
       });
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:courses:create', error, 'DB_WRITE_FAILED');
         return;
       }
-      await admin.from('course_sections').insert({
+      const { error: secErr } = await admin.from('course_sections').insert({
         id: sectionId,
         course_id: courseId,
         title_ar: 'الوحدة الأولى',
         title_en: 'Module 1',
         sort_order: 1,
       });
+      if (secErr) {
+        handleRouteError(res, 'superAdmin:courses:createDefaultSection', secErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'super_admin_created_course', 'course', courseId);
       broadcastServerEvent('admin:refresh', { type: 'course_created', courseId });
       res.status(201).json({ courseId });
+      return;
+    }
+
+    const catExists = db.prepare('SELECT 1 FROM categories WHERE id = ? AND deleted_at IS NULL').get(d.categoryId);
+    if (!catExists) {
+      sendSmartError(res, 400, 'VALIDATION_ERROR', {
+        overrideAr: 'التصنيف المختار غير موجود أو تم حذفه.',
+        overrideEn: 'The selected category does not exist or has been removed.',
+      });
       return;
     }
 
@@ -338,7 +393,7 @@ superAdminEducationRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid course update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
@@ -346,9 +401,20 @@ superAdminEducationRouter.put(
     const isPublished = d.status === 'approved';
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      if (!isUuid(d.categoryId)) {
+        sendSmartError(res, 400, 'VALIDATION_ERROR', {
+          overrideAr: 'يرجى اختيار تصنيف صالح للدورة.',
+          overrideEn: 'Please select a valid category for the course.',
+        });
+        return;
+      }
       const { data: prev } = await admin.from('courses').select('*').eq('id', req.params.id).maybeSingle();
       if (prev) await saveEducationRevision('course', req.params.id, prev, req.user!.id);
-      await admin
+      const { error } = await admin
         .from('courses')
         .update({
           category_id: d.categoryId,
@@ -365,7 +431,19 @@ superAdminEducationRouter.put(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:courses:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
+      const catExists = db.prepare('SELECT 1 FROM categories WHERE id = ? AND deleted_at IS NULL').get(d.categoryId);
+      if (!catExists) {
+        sendSmartError(res, 400, 'VALIDATION_ERROR', {
+          overrideAr: 'التصنيف المختار غير موجود أو تم حذفه.',
+          overrideEn: 'The selected category does not exist or has been removed.',
+        });
+        return;
+      }
       const prev = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id);
       if (prev) await saveEducationRevision('course', req.params.id, prev, req.user!.id);
       db.prepare(`
@@ -387,9 +465,17 @@ superAdminEducationRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const { data: prev } = await admin.from('courses').select('*').eq('id', req.params.id).maybeSingle();
       if (prev) await saveEducationRevision('course', req.params.id, prev, req.user!.id);
-      await admin.from('courses').update({ deleted_at: now, is_published: false, updated_at: now }).eq('id', req.params.id);
+      const { error } = await admin.from('courses').update({ deleted_at: now, is_published: false, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:courses:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       const prev = db.prepare('SELECT * FROM courses WHERE id = ?').get(req.params.id);
       if (prev) await saveEducationRevision('course', req.params.id, prev, req.user!.id);
@@ -407,7 +493,15 @@ superAdminEducationRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('courses').update({ deleted_at: null, is_published: true, status: 'approved', updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('courses').update({ deleted_at: null, is_published: true, status: 'approved', updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:courses:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare("UPDATE courses SET deleted_at = NULL, is_published = 1, status = 'approved', updated_at = ? WHERE id = ?").run(now, req.params.id);
     }
@@ -425,11 +519,20 @@ superAdminEducationRouter.get(
     const courseId = req.params.courseId;
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(courseId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const [secRes, lesRes, resRes] = await Promise.all([
         admin.from('course_sections').select('*').eq('course_id', courseId).order('sort_order', { ascending: true }),
         admin.from('lessons').select('*').eq('course_id', courseId).order('sort_order', { ascending: true }),
         admin.from('course_resources').select('*').eq('course_id', courseId).order('created_at', { ascending: false }),
       ]);
+      const currErr = secRes.error || lesRes.error || resRes.error;
+      if (currErr) {
+        handleRouteError(res, 'superAdmin:curriculum:get', currErr, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ sections: secRes.data || [], lessons: lesRes.data || [], resources: resRes.data || [] });
       return;
     }
@@ -450,7 +553,7 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid section payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const id = randomUUID();
@@ -468,7 +571,7 @@ superAdminEducationRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:sections:create', error, 'DB_WRITE_FAILED');
         return;
       }
       res.status(201).json({ section: data });
@@ -498,20 +601,32 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid lesson payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const lessonId = randomUUID();
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.courseId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       let sectionId = d.sectionId;
       if (!sectionId) {
-        const { data: firstSec } = await admin.from('course_sections').select('id').eq('course_id', req.params.courseId).limit(1).maybeSingle();
+        const { data: firstSec, error: secQueryErr } = await admin.from('course_sections').select('id').eq('course_id', req.params.courseId).limit(1).maybeSingle();
+        if (secQueryErr) {
+          handleRouteError(res, 'superAdmin:lessons:findSection', secQueryErr, 'DB_READ_FAILED');
+          return;
+        }
         if (firstSec) sectionId = firstSec.id;
         else {
           sectionId = randomUUID();
-          await admin.from('course_sections').insert({ id: sectionId, course_id: req.params.courseId, title_ar: 'الوحدة الأولى', title_en: 'Module 1', sort_order: 1 });
+          const { error: secInsErr } = await admin.from('course_sections').insert({ id: sectionId, course_id: req.params.courseId, title_ar: 'الوحدة الأولى', title_en: 'Module 1', sort_order: 1 });
+          if (secInsErr) {
+            handleRouteError(res, 'superAdmin:lessons:createDefaultSection', secInsErr, 'DB_WRITE_FAILED');
+            return;
+          }
         }
       }
       const { data, error } = await admin
@@ -535,7 +650,7 @@ superAdminEducationRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:lessons:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'lesson_created', 'lesson', lessonId);
@@ -582,13 +697,17 @@ superAdminEducationRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid lesson update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.lessonId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('lessons')
         .update({
           title_ar: d.titleAr.trim(),
@@ -603,6 +722,10 @@ superAdminEducationRouter.put(
           sort_order: d.sortOrder,
         })
         .eq('id', req.params.lessonId);
+      if (error) {
+        handleRouteError(res, 'superAdmin:lessons:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(`
         UPDATE lessons SET title_ar = ?, title_en = ?, content_ar = ?, content_en = ?, video_url = ?, resource_url = ?, attachment_url = ?, video_duration_minutes = ?, is_free_preview = ?, sort_order = ? WHERE id = ?
@@ -622,7 +745,15 @@ superAdminEducationRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('lessons').update({ deleted_at: now }).eq('id', req.params.lessonId);
+      if (!isUuid(req.params.lessonId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('lessons').update({ deleted_at: now }).eq('id', req.params.lessonId);
+      if (error) {
+        handleRouteError(res, 'superAdmin:lessons:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE lessons SET deleted_at = ? WHERE id = ?').run(now, req.params.lessonId);
     }
@@ -636,7 +767,15 @@ superAdminEducationRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('lessons').update({ deleted_at: null }).eq('id', req.params.lessonId);
+      if (!isUuid(req.params.lessonId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('lessons').update({ deleted_at: null }).eq('id', req.params.lessonId);
+      if (error) {
+        handleRouteError(res, 'superAdmin:lessons:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE lessons SET deleted_at = NULL WHERE id = ?').run(req.params.lessonId);
     }
@@ -655,7 +794,7 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid resource payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const id = randomUUID();
@@ -676,7 +815,7 @@ superAdminEducationRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:resources:create', error, 'DB_WRITE_FAILED');
         return;
       }
       res.status(201).json({ resource: data });
@@ -695,7 +834,15 @@ superAdminEducationRouter.delete(
   asyncHandler(async (req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('course_resources').delete().eq('id', req.params.resourceId);
+      if (!isUuid(req.params.resourceId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('course_resources').delete().eq('id', req.params.resourceId);
+      if (error) {
+        handleRouteError(res, 'superAdmin:resources:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('DELETE FROM course_resources WHERE id = ?').run(req.params.resourceId);
     }
@@ -724,7 +871,7 @@ superAdminEducationRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid learning path input' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
@@ -753,7 +900,7 @@ superAdminEducationRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:learningPaths:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'learning_path_created', 'learning_path', id);
@@ -779,7 +926,15 @@ superAdminEducationRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('learning_paths').update({ deleted_at: now, is_published: false, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('learning_paths').update({ deleted_at: now, is_published: false, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:learningPaths:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE learning_paths SET deleted_at = ?, is_published = 0, updated_at = ? WHERE id = ?').run(now, now, req.params.id);
     }
@@ -793,12 +948,20 @@ superAdminEducationRouter.patch(
     const schema = z.object({ isApproved: z.boolean() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid review status' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('course_reviews').update({ is_approved: parsed.data.isApproved }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('course_reviews').update({ is_approved: parsed.data.isApproved }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:reviews:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE course_reviews SET is_approved = ? WHERE id = ?').run(parsed.data.isApproved ? 1 : 0, req.params.id);
     }
@@ -811,7 +974,15 @@ superAdminEducationRouter.delete(
   asyncHandler(async (req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('course_reviews').delete().eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('course_reviews').delete().eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:reviews:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('DELETE FROM course_reviews WHERE id = ?').run(req.params.id);
     }

@@ -15,6 +15,8 @@ import {
 import { asyncHandler } from '../asyncHandler';
 import { broadcastServerEvent } from '../ws';
 import { sanitizeUserContent } from '../moderation';
+import { handleRouteError, sendSmartError, sendZodValidationError } from '../errorHandler';
+import { isUuid } from '../../shared/authHelpers';
 
 export const coursesRouter = Router();
 
@@ -222,15 +224,23 @@ coursesRouter.get(
     const admin = getSupabaseAdmin();
 
     if (admin) {
-      const { data: rawCourse } = await admin
+      if (!isUuid(courseId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: rawCourse, error: courseErr } = await admin
         .from('courses')
         .select('*, profiles:teacher_id(full_name, bio), categories:category_id(name_ar, name_en)')
         .eq('id', courseId)
         .is('deleted_at', null)
         .maybeSingle();
 
+      if (courseErr) {
+        handleRouteError(res, 'courses:detail', courseErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!rawCourse) {
-        res.status(404).json({ error: 'Course not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       const prof = rawCourse.profiles as { full_name?: string; bio?: string } | null;
@@ -247,7 +257,10 @@ coursesRouter.get(
         req.user && (req.user.id === course.teacher_id || req.user.role === 'admin' || req.user.role === 'super_admin')
       );
       if (course.status !== 'approved' && !isOwnerOrAdmin) {
-        res.status(403).json({ error: 'This course is not publicly available yet' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'هذه الدورة غير متاحة للجمهور بعد.',
+          overrideEn: 'This course is not publicly available yet.',
+        });
         return;
       }
       await admin.from('courses').update({ views_count: (course.views_count || 0) + 1 }).eq('id', courseId);
@@ -301,12 +314,35 @@ coursesRouter.get(
         student_name: (r.profiles as { full_name?: string } | null)?.full_name || 'Student',
       }));
 
+      const quizIds = (quizRes.data || []).map((q: { id: string }) => q.id);
+      const quizQuestionsMap = new Map<string, Array<{ id: string; questionAr: string; questionEn: string; options: string[] }>>();
+      if ((isEnrolled || isOwnerOrAdmin) && quizIds.length > 0) {
+        const { data: qqRows } = await admin
+          .from('quiz_questions')
+          .select('id, quiz_id, question_ar, question_en, options_json')
+          .in('quiz_id', quizIds);
+        for (const qItem of qqRows || []) {
+          const qid = String(qItem.quiz_id);
+          if (!quizQuestionsMap.has(qid)) quizQuestionsMap.set(qid, []);
+          quizQuestionsMap.get(qid)!.push({
+            id: String(qItem.id),
+            questionAr: String(qItem.question_ar || ''),
+            questionEn: String(qItem.question_en || ''),
+            options: Array.isArray(qItem.options_json) ? (qItem.options_json as string[]) : [],
+          });
+        }
+      }
+      const quizzesWithQuestions = (quizRes.data || []).map((q: Record<string, unknown>) => ({
+        ...q,
+        questions: quizQuestionsMap.get(String(q.id)) || [],
+      }));
+
       res.json({
         course,
         isEnrolled,
         isFavorite,
         sections: structuredSections,
-        quizzes: isEnrolled || isOwnerOrAdmin ? quizRes.data || [] : [],
+        quizzes: isEnrolled || isOwnerOrAdmin ? quizzesWithQuestions : [],
         assignments: isEnrolled || isOwnerOrAdmin ? assignRes.data || [] : [],
         certificate: certRes.data || null,
         reviews,
@@ -327,7 +363,7 @@ coursesRouter.get(
       .get(courseId) as Record<string, unknown> | undefined;
 
     if (!course) {
-      res.status(404).json({ error: 'Course not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
 
@@ -338,7 +374,10 @@ coursesRouter.get(
         req.user.role === 'super_admin');
 
     if (course.status !== 'approved' && !isOwnerOrAdmin) {
-      res.status(403).json({ error: 'This course is not publicly available yet' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'هذه الدورة غير متاحة للجمهور بعد.',
+        overrideEn: 'This course is not publicly available yet.',
+      });
       return;
     }
 
@@ -472,7 +511,7 @@ coursesRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Rating between 1 and 5 is required' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -480,17 +519,25 @@ coursesRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: enrolled } = await admin
+      if (!isUuid(courseId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: enrolled, error: enrErr } = await admin
         .from('enrollments')
         .select('id')
         .eq('student_id', req.user!.id)
         .eq('course_id', courseId)
         .maybeSingle();
-      if (!enrolled) {
-        res.status(403).json({ error: 'Only enrolled students can leave a review' });
+      if (enrErr) {
+        handleRouteError(res, 'courses:reviews:checkEnroll', enrErr, 'DB_READ_FAILED');
         return;
       }
-      await admin.from('course_reviews').upsert(
+      if (!enrolled) {
+        sendSmartError(res, 403, 'ENROLLMENT_REQUIRED');
+        return;
+      }
+      const { error: revErr } = await admin.from('course_reviews').upsert(
         {
           course_id: courseId,
           student_id: req.user!.id,
@@ -501,13 +548,17 @@ coursesRouter.post(
         },
         { onConflict: 'course_id,student_id' }
       );
+      if (revErr) {
+        handleRouteError(res, 'courses:reviews:upsert', revErr, 'DB_WRITE_FAILED');
+        return;
+      }
       res.status(201).json({ ok: true });
       return;
     }
 
     const enrolled = db.prepare('SELECT 1 FROM enrollments WHERE student_id = ? AND course_id = ?').get(req.user!.id, courseId);
     if (!enrolled) {
-      res.status(403).json({ error: 'Only enrolled students can leave a review' });
+      sendSmartError(res, 403, 'ENROLLMENT_REQUIRED');
       return;
     }
     db.prepare(`
@@ -529,9 +580,7 @@ coursesRouter.post(
   requireRoles('teacher', 'admin', 'super_admin'),
   asyncHandler(async (req: AuthedRequest, res) => {
     if (req.user!.role === 'teacher' && req.user!.teacherStatus !== 'approved') {
-      res.status(403).json({
-        error: 'Your teacher account must be approved by an administrator before creating courses.',
-      });
+      sendSmartError(res, 403, 'TEACHER_NOT_APPROVED');
       return;
     }
 
@@ -553,7 +602,7 @@ coursesRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid course details', details: parsed.error.flatten() });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -587,6 +636,13 @@ coursesRouter.post(
     const admin = getSupabaseAdmin();
 
     if (admin) {
+      if (!isUuid(parsed.data.categoryId)) {
+        sendSmartError(res, 400, 'VALIDATION_ERROR', {
+          overrideAr: 'يرجى اختيار تصنيف صالح للدورة.',
+          overrideEn: 'Please select a valid category for the course.',
+        });
+        return;
+      }
       const { error } = await admin.from('courses').insert({
         id: courseId,
         teacher_id: req.user!.id,
@@ -606,18 +662,22 @@ coursesRouter.post(
         updated_at: now,
       });
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'courses:create', error, 'DB_WRITE_FAILED');
         return;
       }
-      await admin.from('course_sections').insert({
+      const { error: secErr } = await admin.from('course_sections').insert({
         id: sectionId,
         course_id: courseId,
         title_ar: secArRes.cleanedText,
         title_en: secEnRes.cleanedText,
         sort_order: 1,
       });
+      if (secErr) {
+        handleRouteError(res, 'courses:createSection', secErr, 'DB_WRITE_FAILED');
+        return;
+      }
       if (parsed.data.initialLessonTitleAr || parsed.data.initialLessonTitleEn) {
-        await admin.from('lessons').insert({
+        const { error: lesErr } = await admin.from('lessons').insert({
           id: randomUUID(),
           section_id: sectionId,
           course_id: courseId,
@@ -630,6 +690,10 @@ coursesRouter.post(
           is_free_preview: true,
           sort_order: 1,
         });
+        if (lesErr) {
+          handleRouteError(res, 'courses:createInitialLesson', lesErr, 'DB_WRITE_FAILED');
+          return;
+        }
       }
       recordAuditLog(req.user!.id, 'course_created_draft', 'course', courseId);
       broadcastServerEvent('admin:refresh', { type: 'course_created' }, ['admin', 'super_admin']);
@@ -704,7 +768,7 @@ coursesRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid lesson payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -717,13 +781,21 @@ coursesRouter.post(
 
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: course } = await admin.from('courses').select('teacher_id').eq('id', courseId).maybeSingle();
+      if (!isUuid(courseId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: course, error: findErr } = await admin.from('courses').select('teacher_id').eq('id', courseId).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'courses:lessons:findCourse', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!course) {
-        res.status(404).json({ error: 'Course not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       if (req.user!.role === 'teacher' && course.teacher_id !== req.user!.id) {
-        res.status(403).json({ error: 'Not authorized to modify this course' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED');
         return;
       }
       let sectionId = parsed.data.sectionId;
@@ -732,12 +804,16 @@ coursesRouter.post(
         if (sec) sectionId = sec.id;
         else {
           sectionId = randomUUID();
-          await admin.from('course_sections').insert({ id: sectionId, course_id: courseId, title_ar: 'الوحدة الأولى', title_en: 'Module 1', sort_order: 1 });
+          const { error: secErr } = await admin.from('course_sections').insert({ id: sectionId, course_id: courseId, title_ar: 'الوحدة الأولى', title_en: 'Module 1', sort_order: 1 });
+          if (secErr) {
+            handleRouteError(res, 'courses:lessons:createSection', secErr, 'DB_WRITE_FAILED');
+            return;
+          }
         }
       }
       const { count } = await admin.from('lessons').select('id', { count: 'exact', head: true }).eq('section_id', sectionId);
       const lessonId = randomUUID();
-      await admin.from('lessons').insert({
+      const { error: lesErr } = await admin.from('lessons').insert({
         id: lessonId,
         section_id: sectionId,
         course_id: courseId,
@@ -750,6 +826,10 @@ coursesRouter.post(
         is_free_preview: parsed.data.isFreePreview,
         sort_order: (count || 0) + 1,
       });
+      if (lesErr) {
+        handleRouteError(res, 'courses:lessons:create', lesErr, 'DB_WRITE_FAILED');
+        return;
+      }
       res.status(201).json({ lessonId });
       return;
     }
@@ -758,11 +838,11 @@ coursesRouter.post(
       | { teacher_id: string }
       | undefined;
     if (!course) {
-      res.status(404).json({ error: 'Course not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     if (req.user!.role === 'teacher' && course.teacher_id !== req.user!.id) {
-      res.status(403).json({ error: 'Not authorized to modify this course' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED');
       return;
     }
 
@@ -817,16 +897,28 @@ coursesRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: course } = await admin.from('courses').select('id, teacher_id').eq('id', req.params.id).maybeSingle();
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: course, error: findErr } = await admin.from('courses').select('id, teacher_id').eq('id', req.params.id).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'courses:submitReview:find', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!course) {
-        res.status(404).json({ error: 'Course not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       if (req.user!.role === 'teacher' && course.teacher_id !== req.user!.id) {
-        res.status(403).json({ error: 'Only the course owner can submit it for review' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED');
         return;
       }
-      await admin.from('courses').update({ status: 'pending_review', updated_at: now }).eq('id', course.id);
+      const { error: updErr } = await admin.from('courses').update({ status: 'pending_review', updated_at: now }).eq('id', course.id);
+      if (updErr) {
+        handleRouteError(res, 'courses:submitReview:update', updErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'course_submitted_review', 'course', course.id);
       broadcastServerEvent('admin:refresh', { type: 'course_review_submitted' }, ['admin', 'super_admin']);
       res.json({ ok: true, status: 'pending_review' });
@@ -837,11 +929,11 @@ coursesRouter.post(
       | { id: string; teacher_id: string; status: string }
       | undefined;
     if (!course) {
-      res.status(404).json({ error: 'Course not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     if (req.user!.role === 'teacher' && course.teacher_id !== req.user!.id) {
-      res.status(403).json({ error: 'Only the course owner can submit it for review' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED');
       return;
     }
 
@@ -860,29 +952,41 @@ coursesRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: course } = await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: course, error: findErr } = await admin
         .from('courses')
         .select('id, title_ar, title_en, price_egp, status')
         .eq('id', req.params.id)
         .is('deleted_at', null)
         .maybeSingle();
-      if (!course || course.status !== 'approved') {
-        res.status(404).json({ error: 'Approved course not found' });
+      if (findErr) {
+        handleRouteError(res, 'courses:enroll:find', findErr, 'DB_READ_FAILED');
         return;
       }
-      const { data: existing } = await admin
+      if (!course || course.status !== 'approved') {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: existing, error: exErr } = await admin
         .from('enrollments')
         .select('id')
         .eq('student_id', req.user!.id)
         .eq('course_id', course.id)
         .maybeSingle();
+      if (exErr) {
+        handleRouteError(res, 'courses:enroll:check', exErr, 'DB_READ_FAILED');
+        return;
+      }
       if (existing) {
         res.json({ enrolled: true, message: 'Already enrolled' });
         return;
       }
       if (Number(course.price_egp) > 0) {
         const orderId = randomUUID();
-        await admin.from('orders').insert({
+        const { error: orderErr } = await admin.from('orders').insert({
           id: orderId,
           user_id: req.user!.id,
           course_id: course.id,
@@ -893,6 +997,20 @@ coursesRouter.post(
           idempotency_key: `${req.user!.id}:${course.id}:${Date.now()}`,
           created_at: now,
         });
+        if (orderErr) {
+          handleRouteError(res, 'courses:enroll:createOrder', orderErr, 'DB_WRITE_FAILED');
+          return;
+        }
+        const { error: itemErr } = await admin.from('order_items').insert({
+          id: randomUUID(),
+          order_id: orderId,
+          course_id: course.id,
+          price_egp: course.price_egp,
+        });
+        if (itemErr) {
+          handleRouteError(res, 'courses:enroll:createOrderItem', itemErr, 'DB_WRITE_FAILED');
+          return;
+        }
         res.status(202).json({
           enrolled: false,
           paymentRequiredFuture: true,
@@ -903,13 +1021,20 @@ coursesRouter.post(
         });
         return;
       }
-      await admin.from('enrollments').insert({
-        id: randomUUID(),
-        student_id: req.user!.id,
-        course_id: course.id,
-        access_type: 'free',
-        enrolled_at: now,
-      });
+      const { error: insErr } = await admin.from('enrollments').upsert(
+        {
+          id: randomUUID(),
+          student_id: req.user!.id,
+          course_id: course.id,
+          access_type: 'free',
+          enrolled_at: now,
+        },
+        { onConflict: 'student_id,course_id' }
+      );
+      if (insErr) {
+        handleRouteError(res, 'courses:enroll:insert', insErr, 'DB_WRITE_FAILED');
+        return;
+      }
       createNotification(
         req.user!.id,
         'تم التسجيل في الدورة',
@@ -928,7 +1053,7 @@ coursesRouter.post(
       | { id: string; title_ar: string; title_en: string; price_egp: number; status: string }
       | undefined;
     if (!course || course.status !== 'approved') {
-      res.status(404).json({ error: 'Approved course not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
 
@@ -985,17 +1110,33 @@ coursesRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: existing } = await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: existing, error: findErr } = await admin
         .from('favorites')
         .select('course_id')
         .eq('student_id', req.user!.id)
         .eq('course_id', req.params.id)
         .maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'courses:favorite:check', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (existing) {
-        await admin.from('favorites').delete().eq('student_id', req.user!.id).eq('course_id', req.params.id);
+        const { error: delErr } = await admin.from('favorites').delete().eq('student_id', req.user!.id).eq('course_id', req.params.id);
+        if (delErr) {
+          handleRouteError(res, 'courses:favorite:delete', delErr, 'DB_WRITE_FAILED');
+          return;
+        }
         res.json({ isFavorite: false });
       } else {
-        await admin.from('favorites').insert({ student_id: req.user!.id, course_id: req.params.id, created_at: new Date().toISOString() });
+        const { error: insErr } = await admin.from('favorites').insert({ student_id: req.user!.id, course_id: req.params.id, created_at: new Date().toISOString() });
+        if (insErr) {
+          handleRouteError(res, 'courses:favorite:insert', insErr, 'DB_WRITE_FAILED');
+          return;
+        }
         res.json({ isFavorite: true });
       }
       return;
@@ -1025,35 +1166,59 @@ coursesRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: lesson } = await admin
+      if (!isUuid(req.params.lessonId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: lesson, error: lesErr } = await admin
         .from('lessons')
         .select('id, course_id, title_ar, title_en')
         .eq('id', req.params.lessonId)
         .is('deleted_at', null)
         .maybeSingle();
-      if (!lesson) {
-        res.status(404).json({ error: 'Lesson not found' });
+      if (lesErr) {
+        handleRouteError(res, 'lessons:complete:find', lesErr, 'DB_READ_FAILED');
         return;
       }
-      const { data: enrolled } = await admin
+      if (!lesson) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: enrolled, error: enrErr } = await admin
         .from('enrollments')
         .select('id')
         .eq('student_id', req.user!.id)
         .eq('course_id', lesson.course_id)
         .maybeSingle();
-      if (!enrolled) {
-        res.status(403).json({ error: 'Enroll in the course to track lesson completion' });
+      if (enrErr) {
+        handleRouteError(res, 'lessons:complete:checkEnroll', enrErr, 'DB_READ_FAILED');
         return;
       }
-      await admin.from('lesson_progress').upsert({ student_id: req.user!.id, lesson_id: lesson.id, completed_at: now });
-      const xpAwarded = awardXpServerSide(req.user!.id, 'lesson_complete', 25, lesson.id, `إكمال درس: ${lesson.title_ar}`, `Completed lesson: ${lesson.title_en}`);
+      if (!enrolled) {
+        sendSmartError(res, 403, 'ENROLLMENT_REQUIRED');
+        return;
+      }
+      const { error: progErr } = await admin
+        .from('lesson_progress')
+        .upsert({ student_id: req.user!.id, lesson_id: lesson.id, completed_at: now }, { onConflict: 'student_id,lesson_id' });
+      if (progErr) {
+        handleRouteError(res, 'lessons:complete:upsertProgress', progErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const xpAwarded = await awardXpServerSide(req.user!.id, 'lesson_complete', 25, lesson.id, `إكمال درس: ${lesson.title_ar}`, `Completed lesson: ${lesson.title_en}`);
+      const { data: achFirst } = await admin.from('achievements').select('id').eq('code', 'first_lesson').maybeSingle();
+      if (achFirst?.id) {
+        await admin
+          .from('student_achievements')
+          .upsert({ student_id: req.user!.id, achievement_id: achFirst.id, unlocked_at: now }, { onConflict: 'student_id,achievement_id' });
+      }
       const { data: courseLessons } = await admin.from('lessons').select('id').eq('course_id', lesson.course_id).is('deleted_at', null);
       const lessonIds = (courseLessons || []).map((l: { id: string }) => l.id);
       const { count: completedLessons } = await admin
         .from('lesson_progress')
         .select('lesson_id', { count: 'exact', head: true })
         .eq('student_id', req.user!.id)
-        .in('lesson_id', lessonIds.length ? lessonIds : ['none']);
+        .in('lesson_id', lessonIds.length ? lessonIds : ['00000000-0000-0000-0000-000000000000']);
 
       let certificateIssued = false;
       if (lessonIds.length > 0 && (completedLessons || 0) >= lessonIds.length) {
@@ -1064,15 +1229,17 @@ coursesRouter.post(
           .eq('course_id', lesson.course_id)
           .maybeSingle();
         if (!existingCert) {
-          await admin.from('certificates').insert({
+          const { error: certErr } = await admin.from('certificates').insert({
             id: randomUUID(),
             student_id: req.user!.id,
             course_id: lesson.course_id,
             certificate_code: `EDU-${randomUUID().slice(0, 8).toUpperCase()}`,
             issued_at: now,
           });
-          awardXpServerSide(req.user!.id, 'course_complete', 100, lesson.course_id, 'إتمام دورة تعليمية بالكامل', 'Completed full course');
-          certificateIssued = true;
+          if (!certErr) {
+            await awardXpServerSide(req.user!.id, 'course_complete', 100, lesson.course_id, 'إتمام دورة تعليمية بالكامل', 'Completed full course');
+            certificateIssued = true;
+          }
         }
       }
       res.json({
@@ -1089,7 +1256,7 @@ coursesRouter.post(
       | { id: string; course_id: string; title_ar: string; title_en: string }
       | undefined;
     if (!lesson) {
-      res.status(404).json({ error: 'Lesson not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
 
@@ -1097,7 +1264,7 @@ coursesRouter.post(
       .prepare('SELECT 1 FROM enrollments WHERE student_id = ? AND course_id = ?')
       .get(req.user!.id, lesson.course_id);
     if (!enrolled) {
-      res.status(403).json({ error: 'Enroll in the course to track lesson completion' });
+      sendSmartError(res, 403, 'ENROLLMENT_REQUIRED');
       return;
     }
 
@@ -1170,70 +1337,154 @@ coursesRouter.post(
 );
 
 // Submit quiz + server-side grading + XP
-coursesRouter.post('/quizzes/:quizId/attempt', requireAuth, (req: AuthedRequest, res) => {
-  const schema = z.object({
-    answers: z.record(z.string(), z.number().int().min(0)),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid quiz answers' });
-    return;
-  }
+coursesRouter.post(
+  '/quizzes/:quizId/attempt',
+  requireAuth,
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      answers: z.record(z.string(), z.number().int().min(0)),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendZodValidationError(res, parsed.error);
+      return;
+    }
 
-  const quiz = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(req.params.quizId) as
-    | { id: string; course_id: string; title_ar: string; title_en: string; passing_score: number }
-    | undefined;
-  if (!quiz) {
-    res.status(404).json({ error: 'Quiz not found' });
-    return;
-  }
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      if (!isUuid(req.params.quizId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: quiz, error: qErr } = await admin
+        .from('quizzes')
+        .select('id, course_id, title_ar, title_en, passing_score')
+        .eq('id', req.params.quizId)
+        .maybeSingle();
+      if (qErr) {
+        handleRouteError(res, 'quizzes:attempt:findQuiz', qErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!quiz) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: questions, error: qqErr } = await admin
+        .from('quiz_questions')
+        .select('id, correct_index')
+        .eq('quiz_id', quiz.id);
+      if (qqErr) {
+        handleRouteError(res, 'quizzes:attempt:findQuestions', qqErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!questions || questions.length === 0) {
+        sendSmartError(res, 400, 'NOT_FOUND', {
+          overrideAr: 'لا يحتوي هذا الاختبار على أسئلة بعد.',
+          overrideEn: 'This quiz does not have any questions yet.',
+        });
+        return;
+      }
+      let correct = 0;
+      for (const q of questions) {
+        if (parsed.data.answers[String(q.id)] === Number(q.correct_index)) correct += 1;
+      }
+      const scorePercent = Math.round((correct / questions.length) * 100);
+      const passed = scorePercent >= Number(quiz.passing_score || 60);
 
-  const questions = db
-    .prepare('SELECT id, correct_index FROM quiz_questions WHERE quiz_id = ?')
-    .all(quiz.id) as Array<{ id: string; correct_index: number }>;
+      const { error: insErr } = await admin.from('quiz_attempts').insert({
+        id: randomUUID(),
+        quiz_id: quiz.id,
+        student_id: req.user!.id,
+        score_percent: scorePercent,
+        passed,
+        attempted_at: now,
+      });
+      if (insErr) {
+        handleRouteError(res, 'quizzes:attempt:insert', insErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
-  if (questions.length === 0) {
-    res.status(400).json({ error: 'Quiz has no questions' });
-    return;
-  }
+      let xpAwarded = 0;
+      if (passed) {
+        const awarded = await awardXpServerSide(
+          req.user!.id,
+          'quiz_passed',
+          50,
+          quiz.id,
+          `اجتياز اختبار: ${quiz.title_ar}`,
+          `Passed quiz: ${quiz.title_en}`
+        );
+        if (awarded) xpAwarded = 50;
+        const { data: achQuiz } = await admin.from('achievements').select('id').eq('code', 'quiz_ace').maybeSingle();
+        if (achQuiz?.id) {
+          await admin
+            .from('student_achievements')
+            .upsert({ student_id: req.user!.id, achievement_id: achQuiz.id, unlocked_at: now }, { onConflict: 'student_id,achievement_id' });
+        }
+      }
 
-  let correct = 0;
-  for (const q of questions) {
-    if (parsed.data.answers[q.id] === q.correct_index) correct += 1;
-  }
-  const scorePercent = Math.round((correct / questions.length) * 100);
-  const passed = scorePercent >= quiz.passing_score;
-  const now = new Date().toISOString();
+      res.json({ scorePercent, passed, correct, total: questions.length, xpAwarded });
+      return;
+    }
 
-  db.prepare('INSERT INTO quiz_attempts (id, quiz_id, student_id, score_percent, passed, attempted_at) VALUES (?, ?, ?, ?, ?, ?)').run(
-    randomUUID(),
-    quiz.id,
-    req.user!.id,
-    scorePercent,
-    passed ? 1 : 0,
-    now
-  );
+    const quiz = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(req.params.quizId) as
+      | { id: string; course_id: string; title_ar: string; title_en: string; passing_score: number }
+      | undefined;
+    if (!quiz) {
+      sendSmartError(res, 404, 'NOT_FOUND');
+      return;
+    }
 
-  let xpAwarded = 0;
-  if (passed) {
-    const awarded = awardXpServerSide(
-      req.user!.id,
-      'quiz_passed',
-      50,
+    const questions = db
+      .prepare('SELECT id, correct_index FROM quiz_questions WHERE quiz_id = ?')
+      .all(quiz.id) as Array<{ id: string; correct_index: number }>;
+
+    if (questions.length === 0) {
+      sendSmartError(res, 400, 'NOT_FOUND', {
+        overrideAr: 'لا يحتوي هذا الاختبار على أسئلة بعد.',
+        overrideEn: 'This quiz does not have any questions yet.',
+      });
+      return;
+    }
+
+    let correct = 0;
+    for (const q of questions) {
+      if (parsed.data.answers[q.id] === q.correct_index) correct += 1;
+    }
+    const scorePercent = Math.round((correct / questions.length) * 100);
+    const passed = scorePercent >= quiz.passing_score;
+
+    db.prepare('INSERT INTO quiz_attempts (id, quiz_id, student_id, score_percent, passed, attempted_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+      randomUUID(),
       quiz.id,
-      `اجتياز اختبار: ${quiz.title_ar}`,
-      `Passed quiz: ${quiz.title_en}`
-    );
-    if (awarded) xpAwarded = 50;
-    db.prepare('INSERT OR IGNORE INTO student_achievements (student_id, achievement_id, unlocked_at) VALUES (?, ?, ?)').run(
       req.user!.id,
-      'ach-2',
+      scorePercent,
+      passed ? 1 : 0,
       now
     );
-  }
 
-  res.json({ scorePercent, passed, correct, total: questions.length, xpAwarded });
-});
+    let xpAwarded = 0;
+    if (passed) {
+      const awarded = await awardXpServerSide(
+        req.user!.id,
+        'quiz_passed',
+        50,
+        quiz.id,
+        `اجتياز اختبار: ${quiz.title_ar}`,
+        `Passed quiz: ${quiz.title_en}`
+      );
+      if (awarded) xpAwarded = 50;
+      db.prepare('INSERT OR IGNORE INTO student_achievements (student_id, achievement_id, unlocked_at) VALUES (?, ?, ?)').run(
+        req.user!.id,
+        'ach-2',
+        now
+      );
+    }
+
+    res.json({ scorePercent, passed, correct, total: questions.length, xpAwarded });
+  })
+);
 
 // Submit assignment
 coursesRouter.post(
@@ -1243,14 +1494,35 @@ coursesRouter.post(
     const schema = z.object({ submissionText: z.string().min(5).max(5000) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Please write at least 5 characters for your assignment submission.' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const cleanText = (await sanitizeUserContent(parsed.data.submissionText.trim())).cleanedText;
     const subId = randomUUID();
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      if (!isUuid(req.params.assignmentId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('assignment_submissions').insert({
+        id: subId,
+        assignment_id: req.params.assignmentId,
+        student_id: req.user!.id,
+        submission_text: cleanText,
+        submitted_at: now,
+      });
+      if (error) {
+        handleRouteError(res, 'assignments:submit', error, 'DB_WRITE_FAILED');
+        return;
+      }
+      res.status(201).json({ submissionId: subId });
+      return;
+    }
     db.prepare(
       'INSERT INTO assignment_submissions (id, assignment_id, student_id, submission_text, submitted_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(subId, req.params.assignmentId, req.user!.id, cleanText, new Date().toISOString());
+    ).run(subId, req.params.assignmentId, req.user!.id, cleanText, now);
     res.status(201).json({ submissionId: subId });
   })
 );

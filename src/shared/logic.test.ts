@@ -10,6 +10,22 @@ import {
 import { computeNextReview } from './spacedRepetition';
 import { getLevelFromXp, analyzeSmartProgress, rankRoadmapsByInterests } from './xpAndProgress';
 import { getDefaultPrivacySettings, resolvePublicProfileView } from './privacy';
+import {
+  UPLOAD_POLICIES,
+  buildSmartErrorPayload,
+  classifyRawError,
+  formatZodIssueToLocalized,
+  isSensitiveOrTechnicalText,
+  resolveSmartError,
+  sanitizeUserVisibleText,
+} from './errorCatalog';
+import {
+  classifySupabaseGetUserError,
+  decodeJwtPayload,
+  isJwtExpiringSoon,
+  isMissingColumnPostgrestError,
+  normalizeRole,
+} from './authHelpers';
 import type { UserProfile } from './types';
 
 test('profanity filter masks English & Arabic variants with **** without false positives', () => {
@@ -211,4 +227,116 @@ test('privacy defaults protect child/student accounts and block enforcement hide
   });
   assert.equal(blockedView.isBlocked, true);
   assert.equal(blockedView.avatarUrl, null);
+});
+
+test('Smart Error catalog resolves bilingual AR/EN messages, exact upload limits, and never leaks sensitive traces', () => {
+  const sessionEn = resolveSmartError('Invalid or expired session token', 'en');
+  assert.equal(sessionEn.code, 'SESSION_EXPIRED');
+  assert.equal(sessionEn.message, 'Your session has expired.');
+  assert.equal(sessionEn.hint, 'Please log in again to continue.');
+
+  const sessionAr = resolveSmartError('Invalid or expired session token', 'ar');
+  assert.equal(sessionAr.code, 'SESSION_EXPIRED');
+  assert.ok(sessionAr.message.includes('انتهت صلاحية'));
+
+  const avatarTooBigEn = resolveSmartError(
+    buildSmartErrorPayload('FILE_TOO_LARGE', {
+      meta: {
+        maxSizeMb: UPLOAD_POLICIES.AVATAR.maxSizeMb,
+        acceptedFormatsEn: UPLOAD_POLICIES.AVATAR.acceptedFormatsEn,
+        acceptedFormatsAr: UPLOAD_POLICIES.AVATAR.acceptedFormatsAr,
+        isImageOnly: true,
+      },
+    }),
+    'en'
+  );
+  assert.ok(avatarTooBigEn.message.includes('2 MB'));
+  assert.ok(avatarTooBigEn.message.includes('This image is too large'));
+
+  const projectTypeAr = resolveSmartError(
+    buildSmartErrorPayload('UNSUPPORTED_FILE_TYPE', {
+      meta: {
+        maxSizeMb: UPLOAD_POLICIES.PROJECT_ATTACHMENT.maxSizeMb,
+        acceptedFormatsEn: UPLOAD_POLICIES.PROJECT_ATTACHMENT.acceptedFormatsEn,
+        acceptedFormatsAr: UPLOAD_POLICIES.PROJECT_ATTACHMENT.acceptedFormatsAr,
+      },
+    }),
+    'ar'
+  );
+  assert.ok(projectTypeAr.message.includes('PNG'));
+  assert.ok(projectTypeAr.message.includes('PDF'));
+
+  const adminMediaBigEn = resolveSmartError(
+    buildSmartErrorPayload('FILE_TOO_LARGE', {
+      meta: {
+        maxSizeMb: UPLOAD_POLICIES.ADMIN_MEDIA.maxSizeMb,
+        acceptedFormatsEn: UPLOAD_POLICIES.ADMIN_MEDIA.acceptedFormatsEn,
+        acceptedFormatsAr: UPLOAD_POLICIES.ADMIN_MEDIA.acceptedFormatsAr,
+      },
+    }),
+    'en'
+  );
+  assert.ok(adminMediaBigEn.message.includes('8 MB'));
+
+  // Raw technical/sensitive strings must be flagged and replaced with safe messages
+  const rawStack = 'Error: SQLITE_CONSTRAINT_UNIQUE at /app/applet/src/server/routes.ts:42:10';
+  assert.equal(isSensitiveOrTechnicalText(rawStack), true);
+  assert.equal(sanitizeUserVisibleText(rawStack), null);
+  const resolvedDb = resolveSmartError(rawStack, 'en');
+  assert.equal(resolvedDb.code, 'UNKNOWN_ERROR');
+  assert.equal(resolvedDb.message.includes('SQLITE_CONSTRAINT_UNIQUE'), false);
+  assert.equal(resolvedDb.message.includes('/src/server/'), false);
+
+  // Unknown failures do not invent causes
+  const unknownEn = resolveSmartError(new Error('totally_unrecognized_xyz_123'), 'en');
+  assert.equal(unknownEn.code, 'UNKNOWN_ERROR');
+  assert.equal(unknownEn.message, 'The operation could not be completed.');
+  assert.ok(unknownEn.hint.includes('Please try again'));
+
+  // Raw error classification covers Supabase, Multer, Postgres, and network failures
+  assert.equal(classifyRawError('Invalid login credentials').code, 'INVALID_CREDENTIALS');
+  assert.equal(classifyRawError('User already registered').code, 'EMAIL_ALREADY_EXISTS');
+  assert.equal(classifyRawError({ code: 'LIMIT_FILE_SIZE' }).code, 'FILE_TOO_LARGE');
+  assert.equal(classifyRawError({ code: '23505' }).code, 'DUPLICATE_ENTRY');
+  assert.equal(classifyRawError(new Error('Failed to fetch')).code, 'NETWORK_ERROR');
+
+  // Zod issue localization produces friendly field messages in AR & EN
+  const emailLoc = formatZodIssueToLocalized({ path: ['email'], code: 'invalid_format', message: 'Invalid email' });
+  assert.equal(emailLoc.en, 'Please enter a valid email address.');
+  assert.ok(emailLoc.ar.includes('بريد إلكتروني'));
+
+  const passLoc = formatZodIssueToLocalized({ path: ['password'], code: 'too_small', minimum: 6 });
+  assert.ok(passLoc.en.includes('6 characters'));
+  assert.ok(passLoc.ar.includes('6'));
+});
+
+test('authHelpers accurately separates expired JWTs, invalid tokens, missing columns, and transient service errors', () => {
+  const makeFakeJwt = (payload: Record<string, unknown>) => {
+    const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const p = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    return `${h}.${p}.sig`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const freshJwt = makeFakeJwt({ sub: 'user-1', exp: nowSec + 3600 });
+  const soonExpiringJwt = makeFakeJwt({ sub: 'user-1', exp: nowSec + 10 });
+  const expiredJwt = makeFakeJwt({ sub: 'user-1', exp: nowSec - 60 });
+
+  assert.equal(decodeJwtPayload(freshJwt)?.sub, 'user-1');
+  assert.equal(isJwtExpiringSoon(freshJwt, 30, nowSec * 1000), false);
+  assert.equal(isJwtExpiringSoon(soonExpiringJwt, 30, nowSec * 1000), true);
+  assert.equal(isJwtExpiringSoon(expiredJwt, 30, nowSec * 1000), true);
+  assert.equal(isJwtExpiringSoon('not-a-jwt', 30), false);
+
+  assert.equal(classifySupabaseGetUserError({ message: 'JWT expired', status: 401 }), 'expired');
+  assert.equal(classifySupabaseGetUserError({ message: 'invalid JWT: unable to parse', status: 401 }), 'invalid');
+  assert.equal(classifySupabaseGetUserError({ message: 'fetch failed', status: 0 }), 'service_error');
+  assert.equal(classifySupabaseGetUserError({ message: 'Upstream timeout', status: 503 }), 'service_error');
+
+  assert.equal(isMissingColumnPostgrestError({ code: '42703', message: 'column profiles.deleted_at does not exist' }), true);
+  assert.equal(isMissingColumnPostgrestError({ code: '23505', message: 'duplicate key' }), false);
+
+  assert.equal(normalizeRole('super_admin'), 'super_admin');
+  assert.equal(normalizeRole('student'), 'student');
+  assert.equal(normalizeRole('hacker_role'), null);
 });

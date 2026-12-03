@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db';
 import { getSupabaseAdmin, isSupabaseServerEnabled } from './supabase';
+import { logServerError, sendSmartError } from './errorHandler';
+import {
+  classifySupabaseGetUserError,
+  isMissingColumnPostgrestError,
+  normalizeRole,
+} from '../shared/authHelpers';
 import type { UserRole } from '../shared/types';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -44,25 +50,36 @@ export function signAuthToken(userId: string, role: UserRole, ttlSeconds = 60 * 
   return `${encoded}.${sig}`;
 }
 
-export function verifyAuthToken(token: string): TokenPayload | null {
-  if (!token || !token.includes('.')) return null;
+export type LocalTokenCheckResult =
+  | { status: 'ok'; payload: TokenPayload }
+  | { status: 'expired' }
+  | { status: 'invalid' };
+
+export function verifyAuthTokenDetailed(token: string): LocalTokenCheckResult {
+  if (!token || !token.includes('.')) return { status: 'invalid' };
   const parts = token.split('.');
-  if (parts.length !== 2) return null;
+  if (parts.length !== 2) return { status: 'invalid' };
   const [encoded, sig] = parts;
-  if (!encoded || !sig) return null;
+  if (!encoded || !sig) return { status: 'invalid' };
   const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(encoded).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { status: 'invalid' };
   try {
     const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
-    if (!parsed.sub || !parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
-      return null;
+    if (!parsed.sub || !parsed.exp) return { status: 'invalid' };
+    if (parsed.exp < Math.floor(Date.now() / 1000)) {
+      return { status: 'expired' };
     }
-    return parsed;
+    return { status: 'ok', payload: parsed };
   } catch {
-    return null;
+    return { status: 'invalid' };
   }
+}
+
+export function verifyAuthToken(token: string): TokenPayload | null {
+  const checked = verifyAuthTokenDetailed(token);
+  return checked.status === 'ok' ? checked.payload : null;
 }
 
 export interface AuthenticatedUser {
@@ -124,58 +141,138 @@ export function loadUserById(userId: string): AuthenticatedUser | null {
   };
 }
 
-async function resolveUserFromToken(token: string): Promise<AuthenticatedUser | null> {
+export type TokenResolutionResult =
+  | { status: 'ok'; user: AuthenticatedUser }
+  | { status: 'expired' }
+  | { status: 'invalid' }
+  | { status: 'profile_missing' }
+  | { status: 'service_error'; error: unknown };
+
+export async function resolveUserFromToken(token: string): Promise<TokenResolutionResult> {
   const admin = getSupabaseAdmin();
   if (admin) {
-    const { data, error } = await admin.auth.getUser(token);
-    if (error || !data?.user) return null;
-    const { data: profile } = await admin
-      .from('profiles')
-      .select('id, email, full_name, role, account_type_label, teacher_status, account_status, xp_total, avatar_url, bio, created_at, last_sign_in_at, deleted_at')
-      .eq('id', data.user.id)
-      .maybeSingle();
+    let authUser: { id: string; email?: string; last_sign_in_at?: string | null } | null = null;
+    try {
+      const { data, error } = await admin.auth.getUser(token);
+      if (error || !data?.user) {
+        const kind = classifySupabaseGetUserError(error);
+        if (kind === 'service_error') {
+          return { status: 'service_error', error: error || new Error('Supabase auth service unavailable') };
+        }
+        return { status: kind };
+      }
+      authUser = data.user;
+    } catch (err) {
+      return { status: 'service_error', error: err };
+    }
 
-    if (!profile || profile.deleted_at) return null;
-    return {
-      id: profile.id,
-      email: profile.email,
-      fullName: profile.full_name,
-      role: profile.role as UserRole,
-      accountTypeLabel: profile.account_type_label,
-      teacherStatus: profile.teacher_status,
-      accountStatus: (profile.account_status as AuthenticatedUser['accountStatus']) || 'active',
-      xpTotal: profile.xp_total || 0,
-      avatarUrl: profile.avatar_url || null,
-      bio: profile.bio || '',
-      createdAt: profile.created_at,
-      lastSignInAt: profile.last_sign_in_at || data.user.last_sign_in_at || null,
-    };
+    try {
+      let { data: profile, error: profErr } = await admin
+        .from('profiles')
+        .select(
+          'id, email, full_name, role, account_type_label, teacher_status, account_status, xp_total, avatar_url, bio, created_at, last_sign_in_at, deleted_at'
+        )
+        .eq('id', authUser.id)
+        .maybeSingle();
+
+      // Schema resilience if optional 0002 columns are absent on a legacy schema
+      if (profErr && isMissingColumnPostgrestError(profErr)) {
+        const fallback = await admin
+          .from('profiles')
+          .select('id, email, full_name, role, account_type_label, teacher_status, xp_total, avatar_url, bio, created_at')
+          .eq('id', authUser.id)
+          .maybeSingle();
+        profile = fallback.data as typeof profile;
+        profErr = fallback.error;
+      }
+
+      if (profErr) {
+        return { status: 'service_error', error: profErr };
+      }
+
+      if (!profile) {
+        return { status: 'profile_missing' };
+      }
+      if (profile.deleted_at) {
+        return { status: 'invalid' };
+      }
+
+      let resolvedRole = normalizeRole(profile.role);
+      if (!resolvedRole) {
+        const { data: roleRows } = await admin
+          .from('user_roles')
+          .select('role')
+          .eq('user_id', profile.id);
+        const candidates = (roleRows || [])
+          .map((r: { role?: unknown }) => normalizeRole(r.role))
+          .filter((r): r is UserRole => Boolean(r));
+        if (candidates.includes('super_admin')) resolvedRole = 'super_admin';
+        else if (candidates.includes('admin')) resolvedRole = 'admin';
+        else resolvedRole = candidates[0] || 'student';
+      }
+
+      return {
+        status: 'ok',
+        user: {
+          id: profile.id,
+          email: profile.email || authUser.email || '',
+          fullName: profile.full_name || authUser.email || 'User',
+          role: resolvedRole,
+          accountTypeLabel: profile.account_type_label || 'student',
+          teacherStatus: profile.teacher_status || 'none',
+          accountStatus: (profile.account_status as AuthenticatedUser['accountStatus']) || 'active',
+          xpTotal: profile.xp_total || 0,
+          avatarUrl: profile.avatar_url || null,
+          bio: profile.bio || '',
+          createdAt: profile.created_at,
+          lastSignInAt: profile.last_sign_in_at || authUser.last_sign_in_at || null,
+        },
+      };
+    } catch (err) {
+      return { status: 'service_error', error: err };
+    }
   }
 
-  const payload = verifyAuthToken(token);
-  if (!payload) return null;
-  return loadUserById(payload.sub);
+  const checked = verifyAuthTokenDetailed(token);
+  if (checked.status === 'expired') return { status: 'expired' };
+  if (checked.status === 'invalid') return { status: 'invalid' };
+
+  const localUser = loadUserById(checked.payload.sub);
+  if (!localUser) return { status: 'profile_missing' };
+  return { status: 'ok', user: localUser };
 }
 
 export function extractTokenFromHeader(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return null;
-  return auth.slice(7).trim();
+  const trimmed = auth.slice(7).trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function touchUserOnlineNonBlocking(userId: string): void {
+  const now = new Date().toISOString();
+  const admin = getSupabaseAdmin();
+  if (admin) {
+    void Promise.resolve(
+      admin.from('profiles').update({ is_online: true, last_seen_at: now }).eq('id', userId)
+    ).catch(() => {});
+    return;
+  }
+  try {
+    db.prepare('UPDATE users SET is_online = 1, last_seen_at = ? WHERE id = ?').run(now, userId);
+  } catch {
+    // Non-critical presence update failure must not break auth
+  }
 }
 
 export async function optionalAuth(req: AuthedRequest, _res: Response, next: NextFunction): Promise<void> {
   try {
     const token = extractTokenFromHeader(req);
     if (token) {
-      const user = await resolveUserFromToken(token);
-      if (user && user.accountStatus === 'active') {
-        req.user = user;
-        const admin = getSupabaseAdmin();
-        if (admin) {
-          await admin.from('profiles').update({ is_online: true, last_seen_at: new Date().toISOString() }).eq('id', user.id);
-        } else {
-          db.prepare('UPDATE users SET is_online = 1, last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
-        }
+      const resolved = await resolveUserFromToken(token);
+      if (resolved.status === 'ok' && resolved.user.accountStatus === 'active') {
+        req.user = resolved.user;
+        touchUserOnlineNonBlocking(resolved.user.id);
       }
     }
   } catch {
@@ -188,41 +285,52 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
   try {
     const token = extractTokenFromHeader(req);
     if (!token) {
-      res.status(401).json({ error: 'Authentication required' });
+      sendSmartError(res, 401, 'AUTH_REQUIRED');
       return;
     }
-    const user = await resolveUserFromToken(token);
-    if (!user) {
-      res.status(401).json({ error: 'Invalid or expired session token' });
+
+    const resolved = await resolveUserFromToken(token);
+    if (resolved.status === 'service_error') {
+      logServerError('requireAuth:service', resolved.error, req);
+      sendSmartError(res, 503, 'SERVICE_UNAVAILABLE');
       return;
     }
-    if (user.accountStatus === 'suspended' || user.accountStatus === 'inactive') {
-      res.status(403).json({
-        error: user.accountStatus === 'suspended' ? 'This account has been suspended' : 'This account is inactive',
-      });
+    if (resolved.status === 'profile_missing') {
+      sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
       return;
     }
+    if (resolved.status === 'expired' || resolved.status === 'invalid') {
+      sendSmartError(res, 401, 'SESSION_EXPIRED');
+      return;
+    }
+
+    const { user } = resolved;
+    if (user.accountStatus === 'suspended') {
+      sendSmartError(res, 403, 'ACCOUNT_SUSPENDED');
+      return;
+    }
+    if (user.accountStatus === 'inactive') {
+      sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
+      return;
+    }
+
     req.user = user;
-    const admin = getSupabaseAdmin();
-    if (admin) {
-      await admin.from('profiles').update({ is_online: true, last_seen_at: new Date().toISOString() }).eq('id', user.id);
-    } else {
-      db.prepare('UPDATE users SET is_online = 1, last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), user.id);
-    }
+    touchUserOnlineNonBlocking(user.id);
     next();
-  } catch {
-    res.status(401).json({ error: 'Authentication check failed' });
+  } catch (err) {
+    logServerError('requireAuth', err, req);
+    sendSmartError(res, 503, 'SERVICE_UNAVAILABLE');
   }
 }
 
 export function requireRoles(...roles: UserRole[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
-      res.status(401).json({ error: 'Authentication required' });
+      sendSmartError(res, 401, 'AUTH_REQUIRED');
       return;
     }
     if (!roles.includes(req.user.role)) {
-      res.status(403).json({ error: 'Insufficient permissions for this action' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED');
       return;
     }
     next();
@@ -254,14 +362,20 @@ export function recordAuditLog(
 ): void {
   const admin = getSupabaseAdmin();
   if (admin) {
-    void admin.from('audit_logs').insert({
-      actor_id: actorId,
-      action,
-      target_type: targetType,
-      target_id: targetId,
-      details_json: details,
-      created_at: new Date().toISOString(),
-    });
+    void Promise.resolve(
+      admin.from('audit_logs').insert({
+        actor_id: actorId,
+        action,
+        target_type: targetType,
+        target_id: targetId,
+        details_json: details,
+        created_at: new Date().toISOString(),
+      })
+    )
+      .then(({ error }) => {
+        if (error) logServerError(`audit_logs:${action}`, error, undefined, 'warn');
+      })
+      .catch((err) => logServerError(`audit_logs:${action}`, err, undefined, 'warn'));
     return;
   }
   db.prepare(
@@ -293,22 +407,50 @@ export function awardXpServerSide(
     const admin = getSupabaseAdmin();
     if (admin) {
       void (async () => {
-        const { data: existing } = await admin
-          .from('xp_transactions')
-          .select('id')
-          .eq('user_id', userId)
-          .eq('action_key', actionKey)
-          .eq('source_ref', sourceRef)
-          .maybeSingle();
-        if (existing) return;
-        await admin.from('xp_transactions').insert({
-          user_id: userId,
-          action_key: actionKey,
-          xp_amount: xpAmount,
-          source_ref: sourceRef,
-        });
-        const { data: prof } = await admin.from('profiles').select('xp_total').eq('id', userId).maybeSingle();
-        await admin.from('profiles').update({ xp_total: (prof?.xp_total || 0) + xpAmount }).eq('id', userId);
+        try {
+          const { data: existing, error: selErr } = await admin
+            .from('xp_transactions')
+            .select('id')
+            .eq('user_id', userId)
+            .eq('action_key', actionKey)
+            .eq('source_ref', sourceRef)
+            .maybeSingle();
+          if (selErr) {
+            logServerError(`xp:check:${actionKey}`, selErr, undefined, 'warn');
+            return;
+          }
+          if (existing) return;
+          const { error: insErr } = await admin.from('xp_transactions').insert({
+            user_id: userId,
+            action_key: actionKey,
+            xp_amount: xpAmount,
+            source_ref: sourceRef,
+          });
+          if (insErr) {
+            if (String((insErr as { code?: string }).code || '') !== '23505') {
+              logServerError(`xp:insert:${actionKey}`, insErr, undefined, 'warn');
+            }
+            return;
+          }
+          const { data: prof, error: profErr } = await admin
+            .from('profiles')
+            .select('xp_total')
+            .eq('id', userId)
+            .maybeSingle();
+          if (profErr) {
+            logServerError(`xp:profile_read:${actionKey}`, profErr, undefined, 'warn');
+            return;
+          }
+          const { error: updErr } = await admin
+            .from('profiles')
+            .update({ xp_total: (prof?.xp_total || 0) + xpAmount })
+            .eq('id', userId);
+          if (updErr) {
+            logServerError(`xp:profile_update:${actionKey}`, updErr, undefined, 'warn');
+          }
+        } catch (err) {
+          logServerError(`xp:award:${actionKey}`, err, undefined, 'warn');
+        }
       })();
     }
     return true;
@@ -344,15 +486,21 @@ export function createNotification(
 ): void {
   const admin = getSupabaseAdmin();
   if (admin) {
-    void admin.from('notifications').insert({
-      user_id: userId,
-      title_ar: titleAr,
-      title_en: titleEn,
-      body_ar: bodyAr,
-      body_en: bodyEn,
-      is_read: false,
-      created_at: new Date().toISOString(),
-    });
+    void Promise.resolve(
+      admin.from('notifications').insert({
+        user_id: userId,
+        title_ar: titleAr,
+        title_en: titleEn,
+        body_ar: bodyAr,
+        body_en: bodyEn,
+        is_read: false,
+        created_at: new Date().toISOString(),
+      })
+    )
+      .then(({ error }) => {
+        if (error) logServerError('notification:insert', error, undefined, 'warn');
+      })
+      .catch((err) => logServerError('notification:insert', err, undefined, 'warn'));
     return;
   }
   db.prepare(

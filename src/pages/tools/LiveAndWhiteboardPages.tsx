@@ -21,8 +21,8 @@ import {
   VideoOff,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
-import { EmptyState } from '../../components/common/States';
+import { apiFetch, getFriendlyClientError } from '../../lib/api';
+import { EmptyState, ErrorBanner } from '../../components/common/States';
 
 // ==========================================
 // EDU WHITEBOARD ENGINE
@@ -61,14 +61,15 @@ export function WhiteboardPage({ embeddedMeetingId }: { embeddedMeetingId?: stri
   const [tool, setTool] = useState<DrawTool>('pen');
   const [color, setColor] = useState('#1769FF');
   const [textInput, setTextInput] = useState('');
+  const [saving, setSaving] = useState(false);
   const drawingRef = useRef<DrawElement | null>(null);
 
   const loadSavedList = useCallback(() => {
     if (!user) return;
     apiFetch<{ boards: typeof savedBoards }>('/api/whiteboards')
       .then((res) => setSavedBoards(res.boards))
-      .catch(() => {});
-  }, [user]);
+      .catch((err) => notify(err, 'error'));
+  }, [user, notify]);
 
   useEffect(() => {
     loadSavedList();
@@ -247,6 +248,7 @@ export function WhiteboardPage({ embeddedMeetingId }: { embeddedMeetingId?: stri
       notify(lang === 'ar' ? 'سجّل الدخول لحفظ السبورة' : 'Sign in to save your whiteboard', 'info');
       return;
     }
+    setSaving(true);
     try {
       if (boardId) {
         await apiFetch(`/api/whiteboards/${boardId}`, {
@@ -263,18 +265,24 @@ export function WhiteboardPage({ embeddedMeetingId }: { embeddedMeetingId?: stri
       loadSavedList();
       notify(lang === 'ar' ? 'تم حفظ السبورة في قاعدة البيانات' : 'Whiteboard saved to database', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Save failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleOpenBoard = async (id: string) => {
-    const res = await apiFetch<{ board: { id: string; title: string; pages: WhiteboardPageData[] } }>(
-      `/api/whiteboards/${id}`
-    );
-    setBoardId(res.board.id);
-    setTitle(res.board.title);
-    setPages(res.board.pages.length > 0 ? res.board.pages : [{ id: 'page-1', elements: [] }]);
-    setPageIdx(0);
+    try {
+      const res = await apiFetch<{ board: { id: string; title: string; pages: WhiteboardPageData[] } }>(
+        `/api/whiteboards/${id}`
+      );
+      setBoardId(res.board.id);
+      setTitle(res.board.title);
+      setPages(res.board.pages.length > 0 ? res.board.pages : [{ id: 'page-1', elements: [] }]);
+      setPageIdx(0);
+    } catch (err) {
+      notify(err, 'error');
+    }
   };
 
   const handleExportPdf = () => {
@@ -315,11 +323,12 @@ export function WhiteboardPage({ embeddedMeetingId }: { embeddedMeetingId?: stri
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            disabled={saving}
             onClick={handleSaveBoard}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1769FF] text-white text-xs font-semibold"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
-            <span>{t.common.save}</span>
+            <span>{saving ? t.common.loading : t.common.save}</span>
           </button>
           <button
             type="button"
@@ -451,22 +460,28 @@ export function LiveClassroomPage() {
   const [camOn, setCamOn] = useState(false);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
   const [recordingConsent, setRecordingConsent] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
-  useEffect(() => {
+  const loadLiveContent = useCallback(() => {
     if (!user) return;
+    setLoadError(null);
     if (!roomId) {
       apiFetch<{ meetings: typeof meetings }>('/api/live/meetings')
         .then((res) => setMeetings(res.meetings))
-        .catch(() => {});
+        .catch((err) => setLoadError(err));
     } else {
       apiFetch<{ meeting: NonNullable<typeof activeMeeting>; attendance: typeof attendance }>(`/api/live/meetings/${roomId}`)
         .then((res) => {
           setActiveMeeting(res.meeting);
           setAttendance(res.attendance);
         })
-        .catch(() => {});
+        .catch((err) => setLoadError(err));
     }
   }, [roomId, user]);
+
+  useEffect(() => {
+    loadLiveContent();
+  }, [loadLiveContent]);
 
   useEffect(() => {
     if (!roomId || !wsConnected) return;
@@ -514,27 +529,38 @@ export function LiveClassroomPage() {
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
       }
-    } catch {
-      setMediaNotice(
-        lang === 'ar'
-          ? 'تعذّر الوصول إلى الكاميرا أو الميكروفون. تحقق من أذونات المتصفح، ولا يتم محاكاة البث.'
-          : 'Camera/microphone permission denied or device unavailable. No fake video stream is simulated.'
-      );
+    } catch (err) {
+      const friendly = getFriendlyClientError(err, lang);
+      setMediaNotice(friendly.fullText);
+      notify(err, 'error');
     }
   };
 
   const handleScreenShare = async () => {
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) {
-        setMediaNotice(lang === 'ar' ? 'مشاركة الشاشة غير مدعومة في هذا المتصفح.' : 'Screen sharing unsupported here.');
+        setMediaNotice(
+          lang === 'ar'
+            ? 'مشاركة الشاشة غير مدعومة في هذا المتصفح أو الاتصال الحالي.'
+            : 'Screen sharing is not supported in this browser context.'
+        );
         return;
       }
       const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
       setLocalStream(screen);
       if (localVideoRef.current) localVideoRef.current.srcObject = screen;
       setMediaNotice(null);
-    } catch {
-      setMediaNotice(lang === 'ar' ? 'تم إلغاء مشاركة الشاشة أو رفض الإذن.' : 'Screen sharing cancelled or denied.');
+    } catch (err) {
+      if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'NotAllowedError') {
+        const msg =
+          lang === 'ar'
+            ? 'تم إلغاء مشاركة الشاشة أو لم يتم منح الإذن. اختر نافذة أو شاشة للمشاركة وأعد المحاولة.'
+            : 'Screen sharing permission was denied or cancelled. Allow screen capture in your browser to share.';
+        setMediaNotice(msg);
+        return;
+      }
+      const friendly = getFriendlyClientError(err, lang);
+      setMediaNotice(friendly.fullText);
     }
   };
 
@@ -559,7 +585,9 @@ export function LiveClassroomPage() {
             : 'Local architecture note: Signaling, chat, attendance, and whiteboard run on the local WebSocket server with zero time/participant limits. Cross-network WebRTC calls require external STUN/TURN relays.'}
         </div>
 
-        {meetings.length === 0 ? (
+        {Boolean(loadError) && meetings.length === 0 ? (
+          <ErrorBanner error={loadError} onRetry={loadLiveContent} />
+        ) : meetings.length === 0 ? (
           <EmptyState
             title={lang === 'ar' ? 'لا توجد فصول مباشرة مجدولة حالياً' : 'No live classrooms scheduled yet'}
             description={lang === 'ar' ? 'يمكن للمعلم جدولة فصل مباشر من لوحة تحكم المعلم.' : 'Teachers can create live classrooms from the Teacher Dashboard.'}
@@ -639,6 +667,8 @@ export function LiveClassroomPage() {
           </button>
         </div>
       </div>
+
+      {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadLiveContent} />}
 
       {mediaNotice && (
         <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-amber-900 dark:text-amber-100">

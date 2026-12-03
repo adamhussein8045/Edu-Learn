@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -18,7 +18,7 @@ import { motion } from 'motion/react';
 import { useApp } from '../../context/AppContext';
 import { apiFetch } from '../../lib/api';
 import { BrandLogo } from '../../components/common/BrandLogo';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminEditShortcut } from '../../components/common/ConfirmDialog';
 import type { SiteSection } from '../../shared/types';
 
@@ -72,27 +72,31 @@ export function HomePage() {
   const [courses, setCourses] = useState<PublicCourseRow[]>([]);
   const [teachers, setTeachers] = useState<PublicTeacherRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [openFaqId, setOpenFaqId] = useState<string | null>(faqItems[0]?.id || 'faq-1');
 
-  useEffect(() => {
-    let active = true;
+  const loadHomeData = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     Promise.all([
       apiFetch<{ courses: PublicCourseRow[] }>('/api/courses'),
       apiFetch<{ teachers: PublicTeacherRow[] }>('/api/teachers'),
     ])
       .then(([cRes, tRes]) => {
-        if (!active) return;
         setCourses(cRes.courses.slice(0, 6));
         setTeachers(tRes.teachers.slice(0, 4));
       })
-      .catch(() => {})
+      .catch((err) => {
+        setLoadError(err);
+      })
       .finally(() => {
-        if (active) setLoading(false);
+        setLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, []);
+
+  useEffect(() => {
+    loadHomeData();
+  }, [loadHomeData]);
 
   const ArrowIcon = lang === 'ar' ? ArrowLeft : ArrowRight;
   const dashboardPath = user
@@ -105,7 +109,6 @@ export function HomePage() {
 
   const activeAnnouncements = announcements.filter((a) => Boolean(a.is_active));
 
-  // Build ordered visible home sections from CMS (fallback to defaults if none stored yet)
   const cmsHomeSections = siteSections
     .filter((s) => s.page_slug === 'home')
     .sort((a, b) => a.sort_order - b.sort_order);
@@ -310,6 +313,8 @@ export function HomePage() {
 
             {loading ? (
               <LoadingSkeleton rows={3} />
+            ) : loadError ? (
+              <ErrorBanner error={loadError} onRetry={loadHomeData} />
             ) : courses.length === 0 ? (
               <EmptyState
                 title={t.common.empty}
@@ -396,7 +401,11 @@ export function HomePage() {
               </div>
             </div>
 
-            {teachers.length === 0 ? (
+            {loading ? (
+              <LoadingSkeleton rows={2} />
+            ) : loadError ? (
+              <ErrorBanner error={loadError} onRetry={loadHomeData} />
+            ) : teachers.length === 0 ? (
               <EmptyState
                 title={t.common.empty}
                 description={
@@ -586,7 +595,6 @@ export function HomePage() {
       }
 
       default: {
-        // Custom Super Admin created homepage section
         if (!cmsSec) return null;
         const bgClass =
           cmsSec.background_style === 'navy'

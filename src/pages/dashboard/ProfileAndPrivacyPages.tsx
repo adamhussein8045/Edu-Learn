@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Eye, Upload } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, getFriendlyClientError, validateUploadFile } from '../../lib/api';
+import { UPLOAD_POLICIES } from '../../shared/errorCatalog';
 import type { PrivacySettings, PublicProfileView } from '../../shared/types';
-import { LoadingSkeleton } from '../../components/common/States';
+import { ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 
 export function ProfileSettingsPage() {
   const { user, lang, t, notify, refreshUser } = useApp();
@@ -11,6 +12,11 @@ export function ProfileSettingsPage() {
   const [bio, setBio] = useState(user?.bio || '');
   const [accountTypeLabel, setAccountTypeLabel] = useState(user?.accountTypeLabel || 'student');
   const [saving, setSaving] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadHint, setUploadHint] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (user) {
@@ -22,16 +28,30 @@ export function ProfileSettingsPage() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
+    if (fullName.trim().length < 2) {
+      setFieldErrors({
+        fullName:
+          lang === 'ar' ? 'يرجى إدخال الاسم الكامل (حرفان على الأقل).' : 'Please enter your full name (at least 2 characters).',
+      });
+      return;
+    }
+    setFieldErrors({});
     setSaving(true);
     try {
       await apiFetch('/api/profile', {
         method: 'PATCH',
-        body: JSON.stringify({ fullName, bio, accountTypeLabel }),
+        body: JSON.stringify({ fullName: fullName.trim(), bio, accountTypeLabel }),
       });
       await refreshUser();
       notify(lang === 'ar' ? 'تم تحديث الملف الشخصي' : 'Profile updated', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Update failed', 'error');
+      const resolved = getFriendlyClientError(err, lang);
+      setSaveError(err);
+      if (Object.keys(resolved.fieldErrors).length > 0) {
+        setFieldErrors(resolved.fieldErrors);
+      }
+      notify(err, 'error');
     } finally {
       setSaving(false);
     }
@@ -39,7 +59,20 @@ export function ProfileSettingsPage() {
 
   const handleAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setUploadError(null);
+    setUploadHint(null);
+
+    const check = validateUploadFile(file, UPLOAD_POLICIES.AVATAR, lang);
+    if (!check.valid) {
+      setUploadError(check.error || '');
+      setUploadHint(check.hint || null);
+      notify(check.error, 'error', check.hint);
+      return;
+    }
+
+    setUploadingAvatar(true);
     const fd = new FormData();
     fd.append('avatar', file);
     try {
@@ -47,7 +80,12 @@ export function ProfileSettingsPage() {
       await refreshUser();
       notify(lang === 'ar' ? 'تم رفع الصورة الشخصية' : 'Profile picture uploaded', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+      const resolved = getFriendlyClientError(err, lang);
+      setUploadError(resolved.message);
+      setUploadHint(resolved.hint || null);
+      notify(err, 'error');
+    } finally {
+      setUploadingAvatar(false);
     }
   };
 
@@ -65,21 +103,32 @@ export function ProfileSettingsPage() {
             </span>
           )}
         </div>
-        <div className="space-y-1.5">
+        <div className="space-y-1.5 min-w-0">
           <p className="text-sm font-semibold text-[#071A3D] dark:text-white">{user?.email}</p>
           <p className="text-xs text-slate-500">
             {lang === 'ar' ? 'تاريخ الانضمام:' : 'Joined:'}{' '}
             {user?.createdAt ? new Date(user.createdAt).toLocaleDateString() : ''}
           </p>
-          <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800">
+          <label className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 ${uploadingAvatar ? 'opacity-60 pointer-events-none' : 'cursor-pointer'}`}>
             <Upload className="w-3.5 h-3.5" />
-            <span>{lang === 'ar' ? 'رفع صورة شخصية' : 'Upload Photo'}</span>
-            <input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={handleAvatarUpload} />
+            <span>{uploadingAvatar ? t.common.loading : lang === 'ar' ? 'رفع صورة شخصية' : 'Upload Photo'}</span>
+            <input type="file" disabled={uploadingAvatar} accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={handleAvatarUpload} />
           </label>
+          <p className="text-[11px] text-slate-400">
+            {lang === 'ar'
+              ? `الصيغ المدعومة: ${UPLOAD_POLICIES.AVATAR.acceptedFormatsAr} (الحد الأقصى ${UPLOAD_POLICIES.AVATAR.maxSizeMb} ميجابايت)`
+              : `Accepted: ${UPLOAD_POLICIES.AVATAR.acceptedFormatsEn} (Max ${UPLOAD_POLICIES.AVATAR.maxSizeMb} MB)`}
+          </p>
+          {uploadError && (
+            <FieldError message={uploadHint ? `${uploadError} ${uploadHint}` : uploadError} />
+          )}
         </div>
       </div>
 
+      <ErrorBanner error={saveError} />
+
       <form
+        noValidate
         onSubmit={handleSave}
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
       >
@@ -89,11 +138,14 @@ export function ProfileSettingsPage() {
           </label>
           <input
             id="prof-name"
-            required
             value={fullName}
-            onChange={(e) => setFullName(e.target.value)}
+            onChange={(e) => {
+              setFullName(e.target.value);
+              if (fieldErrors.fullName) setFieldErrors((p) => ({ ...p, fullName: '' }));
+            }}
             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
+          <FieldError message={fieldErrors.fullName} />
         </div>
 
         <div>
@@ -142,31 +194,49 @@ export function ProfileSettingsPage() {
 export function PrivacySettingsPage() {
   const { user, lang, t, notify } = useApp();
   const [settings, setSettings] = useState<PrivacySettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [previewMode, setPreviewMode] = useState<'stranger' | 'friend'>('stranger');
   const [previewProfile, setPreviewProfile] = useState<PublicProfileView | null>(null);
 
-  const loadPreview = (mode: 'stranger' | 'friend') => {
-    if (!user) return;
-    apiFetch<{ profile: PublicProfileView }>(`/api/users/${user.id}/public?previewAs=${mode}`)
-      .then((res) => setPreviewProfile(res.profile))
-      .catch(() => {});
-  };
+  const loadPreview = useCallback(
+    (mode: 'stranger' | 'friend') => {
+      if (!user) return;
+      apiFetch<{ profile: PublicProfileView }>(`/api/users/${user.id}/public?previewAs=${mode}`)
+        .then((res) => setPreviewProfile(res.profile))
+        .catch(() => {});
+    },
+    [user]
+  );
 
-  useEffect(() => {
+  const loadPrivacy = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     apiFetch<{ settings: PrivacySettings }>('/api/profile/privacy')
       .then((res) => setSettings(res.settings))
-      .catch(() => {});
+      .catch((err) => setLoadError(err))
+      .finally(() => setLoading(false));
     loadPreview(previewMode);
+  }, [loadPreview, previewMode]);
+
+  useEffect(() => {
+    loadPrivacy();
   }, [user?.id]);
 
   useEffect(() => {
     loadPreview(previewMode);
-  }, [previewMode]);
+  }, [previewMode, loadPreview]);
 
+  if (loading) return <LoadingSkeleton rows={5} />;
+  if (loadError) return <ErrorBanner error={loadError} onRetry={loadPrivacy} />;
   if (!settings) return <LoadingSkeleton rows={5} />;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
+    setSaving(true);
     try {
       await apiFetch('/api/profile/privacy', {
         method: 'PUT',
@@ -184,7 +254,10 @@ export function PrivacySettingsPage() {
       notify(lang === 'ar' ? 'تم حفظ إعدادات الخصوصية' : 'Privacy settings saved', 'success');
       loadPreview(previewMode);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Save failed', 'error');
+      setSaveError(err);
+      notify(err, 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -211,6 +284,7 @@ export function PrivacySettingsPage() {
           onSubmit={handleSave}
           className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
         >
+          {Boolean(saveError) && <ErrorBanner error={saveError} />}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="priv-photo" className="block text-xs font-semibold mb-1">
@@ -339,8 +413,12 @@ export function PrivacySettingsPage() {
             </div>
           </div>
 
-          <button type="submit" className="px-5 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold">
-            {t.common.save}
+          <button
+            type="submit"
+            disabled={saving}
+            className="px-5 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60"
+          >
+            {saving ? t.common.loading : t.common.save}
           </button>
         </form>
 

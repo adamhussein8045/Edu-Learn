@@ -7,6 +7,7 @@ import { governanceRouter } from './routes/adminAndGovernance';
 import { superAdminCmsRouter } from './routes/superAdminCms';
 import { superAdminEducationRouter } from './routes/superAdminEducation';
 import { isSupabaseServerEnabled } from './supabase';
+import { globalErrorMiddleware, sendSmartError } from './errorHandler';
 
 export function createApiRouter(): Router {
   const router = Router();
@@ -25,10 +26,11 @@ export function createApiRouter(): Router {
   router.use(superAdminCmsRouter);
   router.use(superAdminEducationRouter);
 
-  router.use((err: unknown, _req: import('express').Request, res: import('express').Response, _next: import('express').NextFunction) => {
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    res.status(400).json({ error: message });
+  router.use((_req, res) => {
+    sendSmartError(res, 404, 'NOT_FOUND');
   });
+
+  router.use(globalErrorMiddleware);
 
   return router;
 }

@@ -13,9 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext';
-import { apiFetch } from '../../../lib/api';
+import { apiFetch, validateUploadFile } from '../../../lib/api';
+import { UPLOAD_POLICIES } from '../../../shared/errorCatalog';
 import { ConfirmDialog } from '../../../components/common/ConfirmDialog';
-import { LoadingSkeleton } from '../../../components/common/States';
+import { ErrorBanner, FieldError, LoadingSkeleton } from '../../../components/common/States';
 import type { MediaAsset } from '../../../shared/types';
 
 // ==========================================
@@ -27,27 +28,39 @@ export function SuperAdminMediaTab() {
   const [folder, setFolder] = useState('all');
   const [uploadFolder, setUploadFolder] = useState('general');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [uploadError, setUploadError] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<MediaAsset | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadAssets = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = folder !== 'all' ? `?folder=${encodeURIComponent(folder)}` : '';
       const res = await apiFetch<{ assets: MediaAsset[] }>(`/api/super-admin/media${qs}`);
       setAssets(res.assets || []);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load media assets', 'error');
+      setLoadError(err);
     } finally {
       setLoading(false);
     }
-  }, [folder, notify]);
+  }, [folder]);
 
   useEffect(() => {
     loadAssets();
   }, [loadAssets]);
 
   const handleUpload = async (file: File) => {
+    setUploadError('');
+    const check = validateUploadFile(file, UPLOAD_POLICIES.ADMIN_MEDIA, lang);
+    if (!check.valid) {
+      const msg = check.hint ? `${check.error} ${check.hint}` : check.error || '';
+      setUploadError(msg);
+      notify(check.error || msg, 'error', check.hint);
+      return;
+    }
+
     setBusy(true);
     const fd = new FormData();
     fd.append('file', file);
@@ -57,7 +70,7 @@ export function SuperAdminMediaTab() {
       notify(lang === 'ar' ? 'تم رفع الملف وحفظه بنجاح' : 'File uploaded successfully', 'success');
       await loadAssets();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -72,7 +85,7 @@ export function SuperAdminMediaTab() {
       notify(lang === 'ar' ? 'تم حذف الملف' : 'Media asset deleted', 'success');
       await loadAssets();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Delete failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -119,10 +132,11 @@ export function SuperAdminMediaTab() {
             <span>{busy ? t.common.loading : lang === 'ar' ? 'رفع صورة / ملف' : 'Upload Media'}</span>
             <input
               type="file"
-              accept="image/png,image/jpeg,image/webp,image/svg+xml,image/x-icon,application/pdf"
+              accept="image/png,image/jpeg,image/webp,image/svg+xml,image/x-icon,image/vnd.microsoft.icon,application/pdf"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
+                e.target.value = '';
                 if (f) void handleUpload(f);
               }}
             />
@@ -130,8 +144,12 @@ export function SuperAdminMediaTab() {
         </div>
       </div>
 
+      <FieldError message={uploadError} />
+
       {loading ? (
         <LoadingSkeleton rows={3} />
+      ) : loadError ? (
+        <ErrorBanner error={loadError} onRetry={loadAssets} />
       ) : assets.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 p-10 text-center text-sm text-slate-500">
           {lang === 'ar' ? 'مكتبة الوسائط فارغة حالياً.' : 'No uploaded media files yet.'}
@@ -195,6 +213,8 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
   const { lang, t, notify, refreshCms } = useApp();
   const [subTab, setSubTab] = useState<'courses' | 'categories' | 'paths' | 'reviews'>('courses');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [thumbUploadError, setThumbUploadError] = useState('');
   const [busy, setBusy] = useState(false);
 
   const [categories, setCategories] = useState<Array<{ id: string; slug: string; name_ar: string; name_en: string; icon_name: string; sort_order: number; is_active: number | boolean; deleted_at?: string | null }>>([]);
@@ -247,6 +267,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
 
   const loadEdu = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<{
         categories: typeof categories;
@@ -258,25 +279,42 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       setCourses(res.courses || []);
       setPaths(res.learningPaths || []);
       setReviews(res.reviews || []);
-      if (!courseForm.categoryId && res.categories?.[0]) {
-        setCourseForm((prev) => ({ ...prev, categoryId: res.categories[0].id }));
-      }
+      setCourseForm((prev) =>
+        !prev.categoryId && res.categories?.[0]
+          ? { ...prev, categoryId: res.categories[0].id }
+          : prev
+      );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load education data', 'error');
+      setLoadError(err);
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, []);
 
   useEffect(() => {
     loadEdu();
   }, [loadEdu]);
 
   const loadCurriculum = async (courseId: string, title: string) => {
-    setCurriculumCourse({ id: courseId, title });
-    const res = await apiFetch<typeof curriculum>(`/api/super-admin/courses/${courseId}/curriculum`);
-    setCurriculum(res);
-    setNewLesson((prev) => ({ ...prev, sectionId: res.sections[0]?.id || '', sortOrder: (res.lessons?.length || 0) + 1 }));
+    try {
+      const res = await apiFetch<typeof curriculum>(`/api/super-admin/courses/${courseId}/curriculum`);
+      setCurriculumCourse({ id: courseId, title });
+      setCurriculum(res);
+      setNewLesson((prev) => ({ ...prev, sectionId: res.sections[0]?.id || '', sortOrder: (res.lessons?.length || 0) + 1 }));
+    } catch (err) {
+      notify(err, 'error');
+    }
+  };
+
+  const runEduAction = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSaveCategory = async (e: React.FormEvent) => {
@@ -298,7 +336,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       notify(lang === 'ar' ? 'تم حفظ التخصص' : 'Category saved', 'success');
       await loadEdu();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -343,13 +381,23 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       notify(lang === 'ar' ? 'تم حفظ الدورة التعليمية' : 'Course saved successfully', 'success');
       await loadEdu();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to save course', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
   };
 
   const handleUploadCourseThumb = async (file: File) => {
+    setThumbUploadError('');
+    const check = validateUploadFile(file, UPLOAD_POLICIES.ADMIN_THUMBNAIL, lang);
+    if (!check.valid) {
+      const msg = check.hint ? `${check.error} ${check.hint}` : check.error || '';
+      setThumbUploadError(msg);
+      notify(check.error || msg, 'error', check.hint);
+      return;
+    }
+
+    setBusy(true);
     const fd = new FormData();
     fd.append('file', file);
     fd.append('folder', 'courses');
@@ -358,7 +406,9 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       setCourseForm((prev) => ({ ...prev, thumbnailUrl: res.asset.file_url }));
       notify(lang === 'ar' ? 'تم رفع صورة الدورة' : 'Course thumbnail uploaded', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -387,7 +437,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       await loadCurriculum(curriculumCourse.id, curriculumCourse.title);
       await loadEdu();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to add lesson', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -396,15 +446,19 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
   const handleAddResource = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!curriculumCourse) return;
+    setBusy(true);
     try {
       await apiFetch(`/api/super-admin/courses/${curriculumCourse.id}/resources`, {
         method: 'POST',
         body: JSON.stringify(newResource),
       });
       setNewResource({ titleAr: '', titleEn: '', fileUrl: '', resourceType: 'document' });
+      notify(lang === 'ar' ? 'تمت إضافة المورد التعليمي' : 'Resource added', 'success');
       await loadCurriculum(curriculumCourse.id, curriculumCourse.title);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -432,13 +486,14 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
       notify(lang === 'ar' ? 'تم إضافة المسار التعليمي' : 'Learning path created', 'success');
       await loadEdu();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
   };
 
   if (loading) return <LoadingSkeleton rows={4} />;
+  if (loadError) return <ErrorBanner error={loadError} onRetry={loadEdu} />;
 
   return (
     <div className="space-y-6">
@@ -498,12 +553,16 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <input placeholder="Thumbnail URL (optional)" value={courseForm.thumbnailUrl} onChange={(e) => setCourseForm({ ...courseForm, thumbnailUrl: e.target.value })} className="flex-1 min-w-[200px] px-3 py-2 rounded-xl border bg-[#F5F8FF] dark:bg-slate-800" />
-              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border cursor-pointer font-semibold">
+              <label className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border font-semibold ${busy ? 'opacity-60 pointer-events-none' : 'cursor-pointer'}`}>
                 <Upload className="w-3.5 h-3.5" />
                 <span>{lang === 'ar' ? 'رفع صورة غلاف' : 'Upload Thumbnail'}</span>
-                <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={(e) => e.target.files?.[0] && void handleUploadCourseThumb(e.target.files[0])} />
+                <input type="file" disabled={busy} accept="image/png,image/jpeg,image/webp" className="hidden" onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = '';
+                  if (f) void handleUploadCourseThumb(f);
+                }} />
               </label>
-              <button type="submit" disabled={busy} className="px-5 py-2 rounded-xl bg-[#1769FF] text-white font-semibold">
+              <button type="submit" disabled={busy} className="px-5 py-2 rounded-xl bg-[#1769FF] text-white font-semibold disabled:opacity-60">
                 {courseForm.id ? t.common.save : t.common.create}
               </button>
               {courseForm.id && (
@@ -516,6 +575,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                 </button>
               )}
             </div>
+            <FieldError message={thumbUploadError} />
           </form>
 
           {/* Courses Table */}
@@ -590,9 +650,10 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                       <button
                         type="button"
                         onClick={() =>
-                          apiFetch(`/api/super-admin/courses/${c.id}/restore`, { method: 'POST' }).then(() => {
-                            refreshCms();
-                            loadEdu();
+                          void runEduAction(async () => {
+                            await apiFetch(`/api/super-admin/courses/${c.id}/restore`, { method: 'POST' });
+                            await refreshCms();
+                            await loadEdu();
                             onMutated?.();
                           })
                         }
@@ -650,9 +711,10 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                       <button
                         type="button"
                         onClick={() =>
-                          apiFetch(`/api/super-admin/lessons/${les.id}`, { method: 'DELETE' }).then(() =>
-                            loadCurriculum(curriculumCourse.id, curriculumCourse.title)
-                          )
+                          void runEduAction(async () => {
+                            await apiFetch(`/api/super-admin/lessons/${les.id}`, { method: 'DELETE' });
+                            await loadCurriculum(curriculumCourse.id, curriculumCourse.title);
+                          })
                         }
                         className="text-red-600 font-semibold"
                       >
@@ -662,9 +724,10 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                       <button
                         type="button"
                         onClick={() =>
-                          apiFetch(`/api/super-admin/lessons/${les.id}/restore`, { method: 'POST' }).then(() =>
-                            loadCurriculum(curriculumCourse.id, curriculumCourse.title)
-                          )
+                          void runEduAction(async () => {
+                            await apiFetch(`/api/super-admin/lessons/${les.id}/restore`, { method: 'POST' });
+                            await loadCurriculum(curriculumCourse.id, curriculumCourse.title);
+                          })
                         }
                         className="text-emerald-600 font-semibold"
                       >
@@ -679,7 +742,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                 <input required placeholder="اسم المرفق (AR)" value={newResource.titleAr} onChange={(e) => setNewResource({ ...newResource, titleAr: e.target.value })} className="px-3 py-1.5 rounded-lg border bg-[#F5F8FF] dark:bg-slate-800" />
                 <input required placeholder="Resource Title (EN)" value={newResource.titleEn} onChange={(e) => setNewResource({ ...newResource, titleEn: e.target.value })} className="px-3 py-1.5 rounded-lg border bg-[#F5F8FF] dark:bg-slate-800" />
                 <input required placeholder="File URL" value={newResource.fileUrl} onChange={(e) => setNewResource({ ...newResource, fileUrl: e.target.value })} className="px-3 py-1.5 rounded-lg border bg-[#F5F8FF] dark:bg-slate-800" />
-                <button type="submit" className="px-3 py-1.5 rounded-lg bg-[#071A3D] dark:bg-[#1769FF] text-white font-semibold">
+                <button type="submit" disabled={busy} className="px-3 py-1.5 rounded-lg bg-[#071A3D] dark:bg-[#1769FF] text-white font-semibold disabled:opacity-60">
                   {lang === 'ar' ? 'إضافة مورد' : 'Add Resource'}
                 </button>
               </form>
@@ -745,7 +808,12 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                   ) : (
                     <button
                       type="button"
-                      onClick={() => apiFetch(`/api/super-admin/categories/${cat.id}/restore`, { method: 'POST' }).then(loadEdu)}
+                      onClick={() =>
+                        void runEduAction(async () => {
+                          await apiFetch(`/api/super-admin/categories/${cat.id}/restore`, { method: 'POST' });
+                          await loadEdu();
+                        })
+                      }
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
                     >
                       {lang === 'ar' ? 'استعادة' : 'Restore'}
@@ -824,20 +892,30 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
                 <div className="flex gap-1.5">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() =>
-                      apiFetch(`/api/super-admin/reviews/${r.id}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({ isApproved: !r.is_approved }),
-                      }).then(loadEdu)
+                      void runEduAction(async () => {
+                        await apiFetch(`/api/super-admin/reviews/${r.id}`, {
+                          method: 'PATCH',
+                          body: JSON.stringify({ isApproved: !r.is_approved }),
+                        });
+                        await loadEdu();
+                      })
                     }
-                    className="px-2.5 py-1 rounded-lg border font-semibold"
+                    className="px-2.5 py-1 rounded-lg border font-semibold disabled:opacity-60"
                   >
                     {r.is_approved ? (lang === 'ar' ? 'إخفاء' : 'Hide') : (lang === 'ar' ? 'إظهار' : 'Approve')}
                   </button>
                   <button
                     type="button"
-                    onClick={() => apiFetch(`/api/super-admin/reviews/${r.id}`, { method: 'DELETE' }).then(loadEdu)}
-                    className="px-2.5 py-1 rounded-lg border border-red-200 text-red-600 font-semibold"
+                    disabled={busy}
+                    onClick={() =>
+                      void runEduAction(async () => {
+                        await apiFetch(`/api/super-admin/reviews/${r.id}`, { method: 'DELETE' });
+                        await loadEdu();
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-red-200 text-red-600 font-semibold disabled:opacity-60"
                   >
                     <Check className="w-3 h-3 inline me-1" />
                     {t.common.delete}
@@ -862,7 +940,7 @@ export function SuperAdminEducationTab({ onMutated }: { onMutated?: () => void }
             await confirmState.action();
             setConfirmState(null);
           } catch (err) {
-            notify(err instanceof Error ? err.message : 'Action failed', 'error');
+            notify(err, 'error');
           } finally {
             setBusy(false);
           }

@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { Award, CheckCircle2, FileText, Heart, Lock, PlayCircle, Star } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { apiFetch } from '../../lib/api';
-import { LoadingSkeleton } from '../../components/common/States';
+import { ErrorBanner, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminEditShortcut } from '../../components/common/ConfirmDialog';
 
 interface LessonItem {
@@ -72,23 +72,27 @@ export function CourseDetailPage() {
     resources?: ResourceItem[];
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [activeLesson, setActiveLesson] = useState<LessonItem | null>(null);
   const [quizAnswers, setQuizAnswers] = useState<Record<string, number>>({});
   const [assignmentText, setAssignmentText] = useState('');
   const [paymentNote, setPaymentNote] = useState<string | null>(null);
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewText, setReviewText] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
 
   const loadCourse = useCallback(async () => {
     if (!id) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<NonNullable<typeof data>>(`/api/courses/${id}`);
       setData(res);
       const firstLesson = res.sections[0]?.lessons[0] || null;
       setActiveLesson((prev) => prev || firstLesson);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Unable to load course', 'error');
+      setLoadError(err);
+      notify(err, 'error');
     } finally {
       setLoading(false);
     }
@@ -100,6 +104,7 @@ export function CourseDetailPage() {
 
   const handleEnroll = async () => {
     if (!id) return;
+    setBusyAction(true);
     try {
       const res = await apiFetch<{
         enrolled?: boolean;
@@ -115,21 +120,27 @@ export function CourseDetailPage() {
       notify(lang === 'ar' ? 'تم التسجيل في الدورة بنجاح!' : 'Enrolled successfully!', 'success');
       await loadCourse();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Enrollment failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleToggleFavorite = async () => {
     if (!id) return;
+    setBusyAction(true);
     try {
       await apiFetch(`/api/courses/${id}/favorite`, { method: 'POST' });
       await loadCourse();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Action failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleCompleteLesson = async (lessonId: string) => {
+    setBusyAction(true);
     try {
       const res = await apiFetch<{ xpAwarded: number; certificateIssued: boolean }>(
         `/api/lessons/${lessonId}/complete`,
@@ -150,14 +161,25 @@ export function CourseDetailPage() {
       await refreshUser();
       await loadCourse();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not complete lesson', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
-  const handleSubmitQuiz = async (quizId: string) => {
+  const handleSubmitQuiz = async (quiz: QuizItem) => {
+    const unanswered = quiz.questions.some((q) => quizAnswers[q.id] === undefined);
+    if (quiz.questions.length > 0 && unanswered) {
+      notify(
+        lang === 'ar' ? 'يرجى الإجابة على جميع أسئلة الاختبار قبل الإرسال.' : 'Please answer all quiz questions before submitting.',
+        'error'
+      );
+      return;
+    }
+    setBusyAction(true);
     try {
       const res = await apiFetch<{ scorePercent: number; passed: boolean; xpAwarded: number }>(
-        `/api/quizzes/${quizId}/attempt`,
+        `/api/quizzes/${quiz.id}/attempt`,
         {
           method: 'POST',
           body: JSON.stringify({ answers: quizAnswers }),
@@ -172,36 +194,51 @@ export function CourseDetailPage() {
       await refreshUser();
       await loadCourse();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Quiz submission failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleSubmitAssignment = async (assignmentId: string) => {
+    if (assignmentText.trim().length < 2) {
+      notify(
+        lang === 'ar' ? 'يرجى كتابة إجابتك على الواجب قبل الإرسال.' : 'Please write your assignment response before submitting.',
+        'error'
+      );
+      return;
+    }
+    setBusyAction(true);
     try {
       await apiFetch(`/api/assignments/${assignmentId}/submit`, {
         method: 'POST',
-        body: JSON.stringify({ submissionText: assignmentText }),
+        body: JSON.stringify({ submissionText: assignmentText.trim() }),
       });
       setAssignmentText('');
       notify(lang === 'ar' ? 'تم إرسال الواجب بنجاح' : 'Assignment submitted', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Submission failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleSubmitReview = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!id) return;
+    setBusyAction(true);
     try {
       await apiFetch(`/api/courses/${id}/reviews`, {
         method: 'POST',
-        body: JSON.stringify({ rating: reviewRating, reviewText }),
+        body: JSON.stringify({ rating: reviewRating, reviewText: reviewText.trim() }),
       });
       setReviewText('');
       notify(lang === 'ar' ? 'تم حفظ تقييمك للدورة' : 'Course review saved', 'success');
       await loadCourse();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to save review', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -209,6 +246,17 @@ export function CourseDetailPage() {
     return (
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10">
         <LoadingSkeleton rows={5} />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="max-w-4xl mx-auto px-4 py-16 space-y-4">
+        <ErrorBanner error={loadError} onRetry={loadCourse} />
+        <Link to="/courses" className="inline-block text-sm font-semibold text-[#1769FF] hover:underline">
+          {t.common.back}
+        </Link>
       </div>
     );
   }
@@ -285,8 +333,9 @@ export function CourseDetailPage() {
             ) : (
               <button
                 type="button"
+                disabled={busyAction}
                 onClick={handleEnroll}
-                className="flex-1 px-4 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold hover:bg-[#1254D4]"
+                className="flex-1 px-4 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold hover:bg-[#1254D4] disabled:opacity-60"
               >
                 {priceEgp === 0
                   ? lang === 'ar'
@@ -301,9 +350,10 @@ export function CourseDetailPage() {
             {user && (
               <button
                 type="button"
+                disabled={busyAction}
                 onClick={handleToggleFavorite}
                 aria-label="Toggle favorite"
-                className={`p-2.5 rounded-xl border ${
+                className={`p-2.5 rounded-xl border disabled:opacity-60 ${
                   data.isFavorite
                     ? 'border-red-300 bg-red-50 text-red-600 dark:bg-red-950/50 dark:border-red-800'
                     : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
@@ -414,8 +464,9 @@ export function CourseDetailPage() {
                 {data.isEnrolled && activeLesson.unlocked && !activeLesson.completed && (
                   <button
                     type="button"
+                    disabled={busyAction}
                     onClick={() => handleCompleteLesson(activeLesson.id)}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700"
+                    className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-60"
                   >
                     {lang === 'ar' ? 'تحديد الدرس كمكتمل (+25 XP)' : 'Mark Lesson Complete (+25 XP)'}
                   </button>
@@ -515,8 +566,9 @@ export function CourseDetailPage() {
               </div>
               <button
                 type="button"
-                onClick={() => handleSubmitQuiz(quiz.id)}
-                className="px-5 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold hover:bg-[#1254D4]"
+                disabled={busyAction}
+                onClick={() => handleSubmitQuiz(quiz)}
+                className="px-5 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold hover:bg-[#1254D4] disabled:opacity-60"
               >
                 {lang === 'ar' ? 'إرسال إجابات الاختبار' : 'Submit Quiz'}
               </button>
@@ -544,8 +596,9 @@ export function CourseDetailPage() {
               />
               <button
                 type="button"
+                disabled={busyAction}
                 onClick={() => handleSubmitAssignment(assign.id)}
-                className="px-5 py-2 rounded-xl bg-[#071A3D] dark:bg-[#1769FF] text-white text-sm font-semibold"
+                className="px-5 py-2 rounded-xl bg-[#071A3D] dark:bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60"
               >
                 {t.common.submit}
               </button>
@@ -583,7 +636,8 @@ export function CourseDetailPage() {
                 />
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold hover:bg-[#1254D4]"
+                  disabled={busyAction}
+                  className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold hover:bg-[#1254D4] disabled:opacity-60"
                 >
                   {lang === 'ar' ? 'نشر التقييم' : 'Submit Review'}
                 </button>

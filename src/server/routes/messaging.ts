@@ -26,6 +26,11 @@ import {
   type ChatParticipant,
   type MessageReceiptEntry,
 } from '../../shared/messaging';
+import {
+  handleRouteError,
+  sendSmartError,
+  sendZodValidationError,
+} from '../errorHandler';
 
 export const messagingRouter = Router();
 
@@ -93,17 +98,24 @@ messagingRouter.get(
             .eq('code_hash', codeHash)
             .maybeSingle();
           if (!collision) {
-            await admin.from('friendship_codes').insert({
+            const { error: insErr } = await admin.from('friendship_codes').insert({
               user_id: uid,
               code_encrypted_or_owner_only: code,
               code_hash: codeHash,
               rotated_at: now,
             });
+            if (insErr) {
+              handleRouteError(res, 'friends.code.create', insErr, 'DB_WRITE_FAILED');
+              return;
+            }
             res.json({ code, rotatedAt: now });
             return;
           }
         }
-        res.status(500).json({ error: 'Unable to allocate friendship code' });
+        sendSmartError(res, 500, 'DB_WRITE_FAILED', {
+          overrideAr: 'تعذر إنشاء رمز صداقة فريد حالياً.',
+          overrideEn: 'Unable to allocate a unique friendship code right now.',
+        });
         return;
       }
 
@@ -138,7 +150,7 @@ messagingRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const uid = req.user!.id;
     if (!checkRateLimit(`regen_code:${uid}`, 5, 60_000)) {
-      res.status(429).json({ error: 'Too many code regenerations. Please wait a minute.' });
+      sendSmartError(res, 429, 'RATE_LIMITED', { meta: { retryAfterSeconds: 60 } });
       return;
     }
     const now = new Date().toISOString();
@@ -154,7 +166,7 @@ messagingRouter.post(
           .eq('code_hash', newHash)
           .maybeSingle();
         if (!collision) {
-          await admin
+          const { error: upsertErr } = await admin
             .from('friendship_codes')
             .upsert({
               user_id: uid,
@@ -162,12 +174,19 @@ messagingRouter.post(
               code_hash: newHash,
               rotated_at: now,
             });
+          if (upsertErr) {
+            handleRouteError(res, 'friends.code.regenerate', upsertErr, 'DB_WRITE_FAILED');
+            return;
+          }
           recordAuditLog(uid, 'friendship_code_regenerated', 'user', uid);
           res.json({ code: newCode, rotatedAt: now });
           return;
         }
       }
-      res.status(500).json({ error: 'Unable to regenerate code right now' });
+      sendSmartError(res, 500, 'DB_WRITE_FAILED', {
+        overrideAr: 'تعذر تجديد رمز الصداقة حالياً.',
+        overrideEn: 'Unable to regenerate your friendship code right now.',
+      });
       return;
     }
 
@@ -187,7 +206,10 @@ messagingRouter.post(
         return;
       }
     }
-    res.status(500).json({ error: 'Unable to regenerate code right now' });
+    sendSmartError(res, 500, 'DB_WRITE_FAILED', {
+      overrideAr: 'تعذر تجديد رمز الصداقة حالياً.',
+      overrideEn: 'Unable to regenerate your friendship code right now.',
+    });
   })
 );
 
@@ -330,14 +352,14 @@ messagingRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const senderId = req.user!.id;
     if (!checkRateLimit(`friend_req:${senderId}`, 10, 60_000)) {
-      res.status(429).json({ error: 'Rate limit exceeded for friend requests' });
+      sendSmartError(res, 429, 'RATE_LIMITED', { meta: { retryAfterSeconds: 60 } });
       return;
     }
 
-    const schema = z.object({ code: z.string().min(7).max(10) });
+    const schema = z.object({ code: z.string().trim().min(7).max(10) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success || !isValidFriendshipCode(parsed.data.code)) {
-      res.status(400).json({ error: 'Invalid friendship code format (expected 3 English letters + 4 digits, e.g. ABC1234)' });
+      sendSmartError(res, 400, 'INVALID_FRIENDSHIP_CODE');
       return;
     }
 
@@ -352,12 +374,22 @@ messagingRouter.post(
         .eq('code_hash', codeHash)
         .maybeSingle();
       if (!targetRow) {
-        res.status(404).json({ error: 'No active account found with that friendship code' });
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'لا يوجد حساب نشط مرتبط برمز الصداقة هذا.',
+          overrideEn: 'No active account was found with that friendship code.',
+          hintOverrideAr: 'تأكد من كتابة الرمز الصحيح من 3 أحرف كبيرة و4 أرقام ثم أعد المحاولة.',
+          hintOverrideEn: 'Verify the 3-letter, 4-digit friendship code with the recipient and try again.',
+        });
         return;
       }
       const targetId = String(targetRow.user_id);
       if (targetId === senderId) {
-        res.status(400).json({ error: 'You cannot add yourself' });
+        sendSmartError(res, 400, 'CANNOT_MODIFY_SELF', {
+          overrideAr: 'لا يمكنك إرسال طلب صداقة إلى حسابك الشخصي.',
+          overrideEn: 'You cannot send a friend request to yourself.',
+          hintOverrideAr: 'اطلب رمز الصداقة الخاص بالمستخدم الآخر لإضافته.',
+          hintOverrideEn: 'Enter another user’s friendship code to connect with them.',
+        });
         return;
       }
 
@@ -367,7 +399,7 @@ messagingRouter.post(
         .or(`and(blocker_id.eq.${senderId},blocked_id.eq.${targetId}),and(blocker_id.eq.${targetId},blocked_id.eq.${senderId})`)
         .limit(1);
       if (blocked && blocked.length > 0) {
-        res.status(403).json({ error: 'Friend request cannot be sent to this account' });
+        sendSmartError(res, 403, 'USER_BLOCKED');
         return;
       }
 
@@ -377,7 +409,10 @@ messagingRouter.post(
         .eq('user_id', targetId)
         .maybeSingle();
       if (priv?.friend_request_policy === 'nobody') {
-        res.status(403).json({ error: 'This user is not accepting friend requests' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'هذا المستخدم لا يقبل طلبات الصداقة حالياً حسب إعدادات الخصوصية.',
+          overrideEn: 'This user is not accepting friend requests based on their privacy settings.',
+        });
         return;
       }
 
@@ -389,7 +424,10 @@ messagingRouter.post(
         .eq('user_b', b)
         .maybeSingle();
       if (alreadyFriends) {
-        res.status(409).json({ error: 'You are already friends' });
+        sendSmartError(res, 409, 'CONFLICT', {
+          overrideAr: 'أنتما أصدقاء بالفعل.',
+          overrideEn: 'You are already friends with this user.',
+        });
         return;
       }
 
@@ -400,13 +438,16 @@ messagingRouter.post(
         .or(`and(sender_id.eq.${senderId},receiver_id.eq.${targetId}),and(sender_id.eq.${targetId},receiver_id.eq.${senderId})`)
         .limit(1);
       if (pending && pending.length > 0) {
-        res.status(409).json({ error: 'A pending friend request already exists' });
+        sendSmartError(res, 409, 'CONFLICT', {
+          overrideAr: 'يوجد طلب صداقة قيد الانتظار بالفعل بينكما.',
+          overrideEn: 'A pending friend request already exists between you and this user.',
+        });
         return;
       }
 
       const reqId = randomUUID();
       const now = new Date().toISOString();
-      await admin.from('friend_requests').insert({
+      const { error: reqErr } = await admin.from('friend_requests').insert({
         id: reqId,
         sender_id: senderId,
         receiver_id: targetId,
@@ -414,6 +455,10 @@ messagingRouter.post(
         created_at: now,
         updated_at: now,
       });
+      if (reqErr) {
+        handleRouteError(res, 'friends.request.create', reqErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
       createNotification(
         targetId,
@@ -432,13 +477,23 @@ messagingRouter.post(
       .get(codeHash) as { user_id: string } | undefined;
 
     if (!targetRow) {
-      res.status(404).json({ error: 'No active account found with that friendship code' });
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'لا يوجد حساب نشط مرتبط برمز الصداقة هذا.',
+        overrideEn: 'No active account was found with that friendship code.',
+        hintOverrideAr: 'تأكد من كتابة الرمز الصحيح من 3 أحرف كبيرة و4 أرقام ثم أعد المحاولة.',
+        hintOverrideEn: 'Verify the 3-letter, 4-digit friendship code with the recipient and try again.',
+      });
       return;
     }
 
     const targetId = targetRow.user_id;
     if (targetId === senderId) {
-      res.status(400).json({ error: 'You cannot add yourself' });
+      sendSmartError(res, 400, 'CANNOT_MODIFY_SELF', {
+        overrideAr: 'لا يمكنك إرسال طلب صداقة إلى حسابك الشخصي.',
+        overrideEn: 'You cannot send a friend request to yourself.',
+        hintOverrideAr: 'اطلب رمز الصداقة الخاص بالمستخدم الآخر لإضافته.',
+        hintOverrideEn: 'Enter another user’s friendship code to connect with them.',
+      });
       return;
     }
 
@@ -446,7 +501,7 @@ messagingRouter.post(
       .prepare('SELECT 1 FROM blocked_users WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)')
       .get(senderId, targetId, targetId, senderId);
     if (blocked) {
-      res.status(403).json({ error: 'Friend request cannot be sent to this account' });
+      sendSmartError(res, 403, 'USER_BLOCKED');
       return;
     }
 
@@ -454,13 +509,19 @@ messagingRouter.post(
       .prepare('SELECT friend_request_policy FROM privacy_settings WHERE user_id = ?')
       .get(targetId) as { friend_request_policy: string } | undefined;
     if (priv?.friend_request_policy === 'nobody') {
-      res.status(403).json({ error: 'This user is not accepting friend requests' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'هذا المستخدم لا يقبل طلبات الصداقة حالياً حسب إعدادات الخصوصية.',
+        overrideEn: 'This user is not accepting friend requests based on their privacy settings.',
+      });
       return;
     }
 
     const [a, b] = senderId < targetId ? [senderId, targetId] : [targetId, senderId];
     if (db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?').get(a, b)) {
-      res.status(409).json({ error: 'You are already friends' });
+      sendSmartError(res, 409, 'CONFLICT', {
+        overrideAr: 'أنتما أصدقاء بالفعل.',
+        overrideEn: 'You are already friends with this user.',
+      });
       return;
     }
 
@@ -468,7 +529,10 @@ messagingRouter.post(
       .prepare("SELECT id FROM friend_requests WHERE ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)) AND status = 'pending'")
       .get(senderId, targetId, targetId, senderId);
     if (existingPending) {
-      res.status(409).json({ error: 'A pending friend request already exists' });
+      sendSmartError(res, 409, 'CONFLICT', {
+        overrideAr: 'يوجد طلب صداقة قيد الانتظار بالفعل بينكما.',
+        overrideEn: 'A pending friend request already exists between you and this user.',
+      });
       return;
     }
 
@@ -532,12 +596,14 @@ async function ensureDirectConversationSupabase(userA: string, userB: string, no
   });
   if (convErr) {
     // Fallback if migration 0003 columns aren't created yet
-    await admin.from('conversations').insert({ id: convId, created_at: now });
+    const { error: fallbackErr } = await admin.from('conversations').insert({ id: convId, created_at: now });
+    if (fallbackErr) throw fallbackErr;
   }
-  await admin.from('conversation_members').insert([
+  const { error: memErr } = await admin.from('conversation_members').insert([
     { conversation_id: convId, user_id: userA, last_read_at: now },
     { conversation_id: convId, user_id: userB, last_read_at: now },
   ]);
+  if (memErr) throw memErr;
   return convId;
 }
 
@@ -587,7 +653,7 @@ messagingRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid response action' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -603,34 +669,68 @@ messagingRouter.post(
         .maybeSingle();
 
       if (!fr || fr.status !== 'pending') {
-        res.status(404).json({ error: 'Pending friend request not found' });
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'لم يتم العثور على طلب صداقة قيد الانتظار.',
+          overrideEn: 'Pending friend request not found.',
+        });
         return;
       }
 
       if (parsed.data.action === 'cancel') {
         if (fr.sender_id !== uid) {
-          res.status(403).json({ error: 'Only the sender can cancel' });
+          sendSmartError(res, 403, 'PERMISSION_DENIED', {
+            overrideAr: 'يمكن لمُرسل الطلب فقط إلغاء طلب الصداقة.',
+            overrideEn: 'Only the sender can cancel this friend request.',
+          });
           return;
         }
-        await admin.from('friend_requests').update({ status: 'cancelled', updated_at: now }).eq('id', fr.id);
+        const { error: cancelErr } = await admin
+          .from('friend_requests')
+          .update({ status: 'cancelled', updated_at: now })
+          .eq('id', fr.id);
+        if (cancelErr) {
+          handleRouteError(res, 'friends.respond.cancel', cancelErr, 'DB_WRITE_FAILED');
+          return;
+        }
         res.json({ ok: true });
         return;
       }
 
       if (fr.receiver_id !== uid) {
-        res.status(403).json({ error: 'Only the recipient can respond' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'يمكن لمستلم الطلب فقط قبول أو رفض طلب الصداقة.',
+          overrideEn: 'Only the recipient can respond to this friend request.',
+        });
         return;
       }
 
       if (parsed.data.action === 'reject') {
-        await admin.from('friend_requests').update({ status: 'rejected', updated_at: now }).eq('id', fr.id);
+        const { error: rejErr } = await admin
+          .from('friend_requests')
+          .update({ status: 'rejected', updated_at: now })
+          .eq('id', fr.id);
+        if (rejErr) {
+          handleRouteError(res, 'friends.respond.reject', rejErr, 'DB_WRITE_FAILED');
+          return;
+        }
         res.json({ ok: true });
         return;
       }
 
       const [a, b] = fr.sender_id < fr.receiver_id ? [fr.sender_id, fr.receiver_id] : [fr.receiver_id, fr.sender_id];
-      await admin.from('friend_requests').update({ status: 'accepted', updated_at: now }).eq('id', fr.id);
-      await admin.from('friendships').upsert({ user_a: a, user_b: b, created_at: now });
+      const { error: accErr } = await admin
+        .from('friend_requests')
+        .update({ status: 'accepted', updated_at: now })
+        .eq('id', fr.id);
+      if (accErr) {
+        handleRouteError(res, 'friends.respond.accept', accErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: fErr } = await admin.from('friendships').upsert({ user_a: a, user_b: b, created_at: now });
+      if (fErr) {
+        handleRouteError(res, 'friends.respond.friendship', fErr, 'DB_WRITE_FAILED');
+        return;
+      }
       const convId = await ensureDirectConversationSupabase(a, b, now);
 
       createNotification(
@@ -650,13 +750,19 @@ messagingRouter.post(
       | { id: string; sender_id: string; receiver_id: string; status: string }
       | undefined;
     if (!fr || fr.status !== 'pending') {
-      res.status(404).json({ error: 'Pending friend request not found' });
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'لم يتم العثور على طلب صداقة قيد الانتظار.',
+        overrideEn: 'Pending friend request not found.',
+      });
       return;
     }
 
     if (parsed.data.action === 'cancel') {
       if (fr.sender_id !== uid) {
-        res.status(403).json({ error: 'Only the sender can cancel' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'يمكن لمُرسل الطلب فقط إلغاء طلب الصداقة.',
+          overrideEn: 'Only the sender can cancel this friend request.',
+        });
         return;
       }
       db.prepare("UPDATE friend_requests SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now, fr.id);
@@ -665,7 +771,10 @@ messagingRouter.post(
     }
 
     if (fr.receiver_id !== uid) {
-      res.status(403).json({ error: 'Only the recipient can respond' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'يمكن لمستلم الطلب فقط قبول أو رفض طلب الصداقة.',
+        overrideEn: 'Only the recipient can respond to this friend request.',
+      });
       return;
     }
 
@@ -706,7 +815,11 @@ messagingRouter.delete(
     const [a, b] = uid < fid ? [uid, fid] : [fid, uid];
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('friendships').delete().eq('user_a', a).eq('user_b', b);
+      const { error: delErr } = await admin.from('friendships').delete().eq('user_a', a).eq('user_b', b);
+      if (delErr) {
+        handleRouteError(res, 'friends.remove', delErr, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('DELETE FROM friendships WHERE user_a = ? AND user_b = ?').run(a, b);
     }
@@ -721,7 +834,10 @@ messagingRouter.post(
     const schema = z.object({ targetUserId: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success || parsed.data.targetUserId === req.user!.id) {
-      res.status(400).json({ error: 'Invalid target user' });
+      sendSmartError(res, 400, parsed.success ? 'CANNOT_MODIFY_SELF' : 'INVALID_INPUT', {
+        overrideAr: 'يرجى تحديد حساب مستخدم صالح للحظر.',
+        overrideEn: 'Please specify a valid other user account to block.',
+      });
       return;
     }
     const uid = req.user!.id;
@@ -731,8 +847,18 @@ messagingRouter.post(
     const admin = getSupabaseAdmin();
 
     if (admin) {
-      await admin.from('blocked_users').upsert({ blocker_id: uid, blocked_id: tid, created_at: now });
-      await admin.from('friendships').delete().eq('user_a', a).eq('user_b', b);
+      const { error: blkErr } = await admin
+        .from('blocked_users')
+        .upsert({ blocker_id: uid, blocked_id: tid, created_at: now }, { onConflict: 'blocker_id,blocked_id' });
+      if (blkErr) {
+        handleRouteError(res, 'friends.block', blkErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: delFriendErr } = await admin.from('friendships').delete().eq('user_a', a).eq('user_b', b);
+      if (delFriendErr) {
+        handleRouteError(res, 'friends.blockRemoveFriendship', delFriendErr, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       const tx = db.transaction(() => {
         db.prepare('INSERT OR IGNORE INTO blocked_users (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)').run(uid, tid, now);
@@ -750,7 +876,15 @@ messagingRouter.delete(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('blocked_users').delete().eq('blocker_id', req.user!.id).eq('blocked_id', req.params.targetUserId);
+      const { error: unblkErr } = await admin
+        .from('blocked_users')
+        .delete()
+        .eq('blocker_id', req.user!.id)
+        .eq('blocked_id', req.params.targetUserId);
+      if (unblkErr) {
+        handleRouteError(res, 'friends.unblock', unblkErr, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('DELETE FROM blocked_users WHERE blocker_id = ? AND blocked_id = ?').run(req.user!.id, req.params.targetUserId);
     }
@@ -765,20 +899,20 @@ messagingRouter.post(
     const schema = z.object({
       targetType: z.enum(['user', 'message', 'project', 'comment']),
       targetId: z.string().min(1),
-      reason: z.string().min(5).max(1000),
+      reason: z.string().trim().min(5).max(1000),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Please provide a clear report reason (at least 5 characters)' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
-    const sanitized = await sanitizeUserContent(parsed.data.reason.trim());
+    const sanitized = await sanitizeUserContent(parsed.data.reason);
     const id = randomUUID();
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
 
     if (admin) {
-      await admin.from('moderation_reports').insert({
+      const { error: repErr } = await admin.from('moderation_reports').insert({
         id,
         reporter_id: req.user!.id,
         target_type: parsed.data.targetType,
@@ -787,6 +921,10 @@ messagingRouter.post(
         status: 'open',
         created_at: now,
       });
+      if (repErr) {
+        handleRouteError(res, 'reports.create', repErr, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(
         "INSERT INTO moderation_reports (id, reporter_id, target_type, target_id, reason, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)"
@@ -1285,7 +1423,10 @@ messagingRouter.post(
     const schema = z.object({ peerId: z.string().min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success || parsed.data.peerId === req.user!.id) {
-      res.status(400).json({ error: 'Valid recipient user is required' });
+      sendSmartError(res, 400, 'INVALID_INPUT', {
+        overrideAr: 'يرجى اختيار مستخدم صالح لبدء المحادثة.',
+        overrideEn: 'Please select a valid recipient to start a conversation.',
+      });
       return;
     }
 
@@ -1302,7 +1443,7 @@ messagingRouter.post(
         .or(`and(blocker_id.eq.${uid},blocked_id.eq.${peerId}),and(blocker_id.eq.${peerId},blocked_id.eq.${uid})`)
         .limit(1);
       if (blocked && blocked.length > 0) {
-        res.status(403).json({ error: 'Conversation unavailable due to block settings' });
+        sendSmartError(res, 403, 'USER_BLOCKED');
         return;
       }
 
@@ -1313,7 +1454,7 @@ messagingRouter.post(
           admin.from('profiles').select('role').eq('id', peerId).maybeSingle(),
         ]);
         if (!friend && !['admin', 'super_admin', 'teacher'].includes(String(peerProf?.role || ''))) {
-          res.status(403).json({ error: 'Messaging is unlocked once you accept a friend request' });
+          sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED');
           return;
         }
       }
@@ -1329,7 +1470,7 @@ messagingRouter.post(
       .prepare('SELECT 1 FROM blocked_users WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)')
       .get(uid, peerId, peerId, uid);
     if (blocked) {
-      res.status(403).json({ error: 'Conversation unavailable due to block settings' });
+      sendSmartError(res, 403, 'USER_BLOCKED');
       return;
     }
 
@@ -1338,7 +1479,7 @@ messagingRouter.post(
       const isFriend = db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?').get(a, b);
       const peerRow = db.prepare('SELECT role FROM users WHERE id = ?').get(peerId) as { role: string } | undefined;
       if (!isFriend && !['admin', 'super_admin', 'teacher'].includes(peerRow?.role || '')) {
-        res.status(403).json({ error: 'Messaging is unlocked once you accept a friend request' });
+        sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED');
         return;
       }
     }
@@ -1355,23 +1496,26 @@ messagingRouter.post(
   requireAuth,
   asyncHandler(async (req: AuthedRequest, res) => {
     const schema = z.object({
-      title: z.string().min(2).max(100),
+      title: z.string().trim().min(2).max(100),
       memberIds: z.array(z.string().min(1)).min(1).max(50),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Group title and at least one participant are required' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
     const uid = req.user!.id;
     const uniqueMembers = Array.from(new Set(parsed.data.memberIds.filter((id) => id !== uid)));
     if (uniqueMembers.length === 0) {
-      res.status(400).json({ error: 'Select at least one other participant' });
+      sendSmartError(res, 400, 'VALIDATION_ERROR', {
+        overrideAr: 'يرجى اختيار مشارك واحد آخر على الأقل لإنشاء المجموعة.',
+        overrideEn: 'Please select at least one other participant to create a group chat.',
+      });
       return;
     }
 
-    const sanitizedTitle = (await sanitizeUserContent(parsed.data.title.trim())).cleanedText;
+    const sanitizedTitle = (await sanitizeUserContent(parsed.data.title)).cleanedText;
     const isStaff = ['teacher', 'admin', 'super_admin'].includes(req.user!.role);
     const now = new Date().toISOString();
     const convId = randomUUID();
@@ -1387,7 +1531,10 @@ messagingRouter.post(
 
       for (const mid of uniqueMembers) {
         if (blockedSet.has(mid)) {
-          res.status(403).json({ error: 'Cannot add blocked users to a group conversation' });
+          sendSmartError(res, 403, 'USER_BLOCKED', {
+            overrideAr: 'لا يمكن إضافة مستخدم محظور إلى محادثة جماعية.',
+            overrideEn: 'Cannot add blocked users to a group conversation.',
+          });
           return;
         }
       }
@@ -1400,7 +1547,10 @@ messagingRouter.post(
         const friendSet = new Set((friendRows || []).map((f) => (f.user_a === uid ? f.user_b : f.user_a)));
         for (const mid of uniqueMembers) {
           if (!friendSet.has(mid)) {
-            res.status(403).json({ error: 'You can only add accepted friends to a group chat' });
+            sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED', {
+              overrideAr: 'يمكنك إضافة الأصدقاء المعتمدين فقط إلى محادثة جماعية.',
+              overrideEn: 'You can only add accepted friends to a group chat.',
+            });
             return;
           }
         }
@@ -1415,11 +1565,11 @@ messagingRouter.post(
         updated_at: now,
       });
       if (convErr) {
-        res.status(400).json({ error: convErr.message });
+        handleRouteError(res, 'messages.createGroup', convErr, 'DB_WRITE_FAILED');
         return;
       }
 
-      await admin.from('conversation_members').insert([
+      const { error: memErr } = await admin.from('conversation_members').insert([
         { conversation_id: convId, user_id: uid, role: 'owner', joined_at: now, last_read_at: now },
         ...uniqueMembers.map((mid) => ({
           conversation_id: convId,
@@ -1429,6 +1579,10 @@ messagingRouter.post(
           last_read_at: now,
         })),
       ]);
+      if (memErr) {
+        handleRouteError(res, 'messages.createGroupMembers', memErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
       for (const m of [uid, ...uniqueMembers]) {
         broadcastToUser(m, 'conversation:updated', { conversationId: convId });
@@ -1442,13 +1596,19 @@ messagingRouter.post(
         .prepare('SELECT 1 FROM blocked_users WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)')
         .get(uid, mid, mid, uid);
       if (blocked) {
-        res.status(403).json({ error: 'Cannot add blocked users to a group conversation' });
+        sendSmartError(res, 403, 'USER_BLOCKED', {
+          overrideAr: 'لا يمكن إضافة مستخدم محظور إلى محادثة جماعية.',
+          overrideEn: 'Cannot add blocked users to a group conversation.',
+        });
         return;
       }
       if (!isStaff) {
         const [a, b] = uid < mid ? [uid, mid] : [mid, uid];
         if (!db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?').get(a, b)) {
-          res.status(403).json({ error: 'You can only add accepted friends to a group chat' });
+          sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED', {
+            overrideAr: 'يمكنك إضافة الأصدقاء المعتمدين فقط إلى محادثة جماعية.',
+            overrideEn: 'You can only add accepted friends to a group chat.',
+          });
           return;
         }
       }
@@ -1500,7 +1660,10 @@ messagingRouter.get(
         .eq('user_id', uid)
         .maybeSingle();
       if (!member) {
-        res.status(403).json({ error: 'Not a participant in this conversation' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
 
@@ -1592,7 +1755,10 @@ messagingRouter.get(
       .prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?')
       .get(convId, uid);
     if (!member) {
-      res.status(403).json({ error: 'Not a participant in this conversation' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -1695,7 +1861,10 @@ messagingRouter.post(
         .eq('user_id', uid)
         .maybeSingle();
       if (!member) {
-        res.status(403).json({ error: 'Not a participant' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
 
@@ -1749,7 +1918,10 @@ messagingRouter.post(
 
     const member = db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(convId, uid);
     if (!member) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -1809,15 +1981,22 @@ messagingRouter.post(
         .eq('user_id', uid)
         .maybeSingle();
       if (!member) {
-        res.status(403).json({ error: 'Not a participant' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
 
-      await admin
+      const { error: memUpdErr } = await admin
         .from('conversation_members')
         .update({ last_read_at: now })
         .eq('conversation_id', convId)
         .eq('user_id', uid);
+      if (memUpdErr) {
+        handleRouteError(res, 'messages.readUpdateMember', memUpdErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
       let msgQuery = admin.from('messages').select('id, sender_id').eq('conversation_id', convId).neq('sender_id', uid);
       if (targetIds && targetIds.length > 0) msgQuery = msgQuery.in('id', targetIds);
@@ -1853,7 +2032,11 @@ messagingRouter.post(
       }
 
       if (upsertRows.length > 0) {
-        await admin.from('message_receipts').upsert(upsertRows, { onConflict: 'message_id,user_id' });
+        const { error: recErr } = await admin.from('message_receipts').upsert(upsertRows, { onConflict: 'message_id,user_id' });
+        if (recErr) {
+          handleRouteError(res, 'messages.readUpsertReceipts', recErr, 'DB_WRITE_FAILED');
+          return;
+        }
         const bySender = new Map<string, string[]>();
         for (const mid of unreadIds) {
           const msg = (msgs || []).find((m) => String(m.id) === mid);
@@ -1880,7 +2063,10 @@ messagingRouter.post(
 
     const member = db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(convId, uid);
     if (!member) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -1952,19 +2138,19 @@ messagingRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const uid = req.user!.id;
     if (!checkRateLimit(`rest_chat:${uid}`, 40, 60_000)) {
-      res.status(429).json({ error: 'Message rate limit exceeded' });
+      sendSmartError(res, 429, 'RATE_LIMITED', { meta: { retryAfterSeconds: 60 } });
       return;
     }
 
     const convId = req.params.conversationId;
-    const schema = z.object({ body: z.string().min(1).max(2000) });
+    const schema = z.object({ body: z.string().trim().min(1).max(2000) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Message cannot be empty' });
+      sendZodValidationError(res, parsed.error, 'EMPTY_MESSAGE');
       return;
     }
 
-    const sanitized = await sanitizeUserContent(parsed.data.body.trim());
+    const sanitized = await sanitizeUserContent(parsed.data.body);
     const msgId = randomUUID();
     const now = new Date().toISOString();
     const isStaff = ['teacher', 'admin', 'super_admin'].includes(req.user!.role);
@@ -1977,7 +2163,10 @@ messagingRouter.post(
       ]);
       const memberIds = (members || []).map((m) => String(m.user_id));
       if (!conv || !memberIds.includes(uid)) {
-        res.status(403).json({ error: 'Not a participant in this conversation' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
       const peerIds = memberIds.filter((id) => id !== uid);
@@ -1989,7 +2178,7 @@ messagingRouter.post(
       const blockedSet = new Set((blocked || []).map((b) => (b.blocker_id === uid ? b.blocked_id : b.blocker_id)));
       for (const pid of peerIds) {
         if (blockedSet.has(pid)) {
-          res.status(403).json({ error: 'Messaging unavailable due to block settings' });
+          sendSmartError(res, 403, 'USER_BLOCKED');
           return;
         }
       }
@@ -2002,7 +2191,7 @@ messagingRouter.post(
           admin.from('profiles').select('role').eq('id', pid).maybeSingle(),
         ]);
         if (!friend && !['admin', 'super_admin', 'teacher'].includes(String(peerProf?.role || ''))) {
-          res.status(403).json({ error: 'Messaging is only available between accepted friends' });
+          sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED');
           return;
         }
       }
@@ -2028,14 +2217,18 @@ messagingRouter.post(
           created_at: now,
         });
         if (basicErr) {
-          res.status(400).json({ error: basicErr.message });
+          handleRouteError(res, 'messages.send', basicErr, 'DB_WRITE_FAILED');
           return;
         }
       }
 
-      await admin.from('conversations').update({ updated_at: now }).eq('id', convId);
+      const { error: convUpdErr } = await admin.from('conversations').update({ updated_at: now }).eq('id', convId);
+      if (convUpdErr) {
+        handleRouteError(res, 'messages.sendUpdateConv', convUpdErr, 'DB_WRITE_FAILED');
+        return;
+      }
       if (peerIds.length > 0) {
-        await admin.from('message_receipts').insert(
+        const { error: recInsErr } = await admin.from('message_receipts').insert(
           peerIds.map((pid) => ({
             message_id: msgId,
             user_id: pid,
@@ -2043,6 +2236,10 @@ messagingRouter.post(
             read_at: null,
           }))
         );
+        if (recInsErr) {
+          handleRouteError(res, 'messages.sendInsertReceipts', recInsErr, 'DB_WRITE_FAILED');
+          return;
+        }
       }
 
       const out: ChatMessage = {
@@ -2084,7 +2281,10 @@ messagingRouter.post(
     const memberIds = members.map((m) => m.user_id);
 
     if (!conv || !memberIds.includes(uid)) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -2094,7 +2294,7 @@ messagingRouter.post(
         .prepare('SELECT 1 FROM blocked_users WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)')
         .get(uid, pid, pid, uid);
       if (blocked) {
-        res.status(403).json({ error: 'Messaging unavailable due to block settings' });
+        sendSmartError(res, 403, 'USER_BLOCKED');
         return;
       }
       if ((conv.type || 'direct') === 'direct' && !isStaff) {
@@ -2102,7 +2302,7 @@ messagingRouter.post(
         const isFriend = db.prepare('SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ?').get(a, b);
         const peerRow = db.prepare('SELECT role FROM users WHERE id = ?').get(pid) as { role: string } | undefined;
         if (!isFriend && !['admin', 'super_admin', 'teacher'].includes(peerRow?.role || '')) {
-          res.status(403).json({ error: 'Messaging is only available between accepted friends' });
+          sendSmartError(res, 403, 'FRIENDSHIP_REQUIRED');
           return;
         }
       }
@@ -2161,14 +2361,14 @@ messagingRouter.patch(
   asyncHandler(async (req: AuthedRequest, res) => {
     const uid = req.user!.id;
     const { conversationId, messageId } = req.params;
-    const schema = z.object({ body: z.string().min(1).max(2000) });
+    const schema = z.object({ body: z.string().trim().min(1).max(2000) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Edited message cannot be empty' });
+      sendZodValidationError(res, parsed.error, 'EMPTY_MESSAGE');
       return;
     }
 
-    const sanitized = await sanitizeUserContent(parsed.data.body.trim());
+    const sanitized = await sanitizeUserContent(parsed.data.body);
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
 
@@ -2180,19 +2380,31 @@ messagingRouter.patch(
       ]);
 
       if (!member) {
-        res.status(403).json({ error: 'Not a participant in this conversation' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
       if (!msg) {
-        res.status(404).json({ error: 'Message not found' });
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'الرسالة المطلوبة غير موجودة.',
+          overrideEn: 'Message not found.',
+        });
         return;
       }
       if (msg.sender_id !== uid) {
-        res.status(403).json({ error: 'You can only edit your own messages' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'يمكنك تعديل رسائلك الخاصة فقط.',
+          overrideEn: 'You can only edit your own messages.',
+        });
         return;
       }
       if (msg.deleted_for_everyone) {
-        res.status(400).json({ error: 'Deleted messages cannot be edited' });
+        sendSmartError(res, 409, 'CONFLICT', {
+          overrideAr: 'لا يمكن تعديل رسالة تم حذفها للجميع.',
+          overrideEn: 'Deleted messages cannot be edited.',
+        });
         return;
       }
 
@@ -2211,7 +2423,7 @@ messagingRouter.patch(
         .eq('id', messageId);
 
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'messages.edit', error, 'DB_WRITE_FAILED');
         return;
       }
 
@@ -2233,7 +2445,10 @@ messagingRouter.patch(
 
     const member = db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(conversationId, uid);
     if (!member) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -2241,15 +2456,24 @@ messagingRouter.patch(
       | Record<string, unknown>
       | undefined;
     if (!msg) {
-      res.status(404).json({ error: 'Message not found' });
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'الرسالة المطلوبة غير موجودة.',
+        overrideEn: 'Message not found.',
+      });
       return;
     }
     if (msg.sender_id !== uid) {
-      res.status(403).json({ error: 'You can only edit your own messages' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'يمكنك تعديل رسائلك الخاصة فقط.',
+        overrideEn: 'You can only edit your own messages.',
+      });
       return;
     }
     if (toBool(msg.deleted_for_everyone)) {
-      res.status(400).json({ error: 'Deleted messages cannot be edited' });
+      sendSmartError(res, 409, 'CONFLICT', {
+        overrideAr: 'لا يمكن تعديل رسالة تم حذفها للجميع.',
+        overrideEn: 'Deleted messages cannot be edited.',
+      });
       return;
     }
 
@@ -2310,16 +2534,22 @@ messagingRouter.delete(
       ]);
 
       if (!member && !isAdminMod) {
-        res.status(403).json({ error: 'Not a participant in this conversation' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
       if (!msg) {
-        res.status(404).json({ error: 'Message not found' });
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'الرسالة المطلوبة غير موجودة.',
+          overrideEn: 'Message not found.',
+        });
         return;
       }
 
       if (scope === 'me') {
-        await admin.from('message_receipts').upsert(
+        const { error: delMeErr } = await admin.from('message_receipts').upsert(
           {
             message_id: messageId,
             user_id: uid,
@@ -2327,17 +2557,24 @@ messagingRouter.delete(
           },
           { onConflict: 'message_id,user_id' }
         );
+        if (delMeErr) {
+          handleRouteError(res, 'messages.deleteMe', delMeErr, 'DB_WRITE_FAILED');
+          return;
+        }
         broadcastToUser(uid, 'chat:deleted', { id: messageId, conversationId, scope: 'me' });
         res.json({ ok: true, scope: 'me' });
         return;
       }
 
       if (msg.sender_id !== uid && !isAdminMod) {
-        res.status(403).json({ error: 'You can only delete your own messages for everyone' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'يمكنك حذف رسائلك الخاصة للجميع فقط.',
+          overrideEn: 'You can only delete your own messages for everyone.',
+        });
         return;
       }
 
-      await admin
+      const { error: delAllErr } = await admin
         .from('messages')
         .update({
           body: '',
@@ -2346,6 +2583,10 @@ messagingRouter.delete(
           deleted_by: uid,
         })
         .eq('id', messageId);
+      if (delAllErr) {
+        handleRouteError(res, 'messages.deleteEveryone', delAllErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
       if (msg.sender_id !== uid && isAdminMod) {
         recordAuditLog(uid, 'message_moderated_deleted_for_everyone', 'message', messageId, { conversationId });
@@ -2361,7 +2602,10 @@ messagingRouter.delete(
 
     const member = db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(conversationId, uid);
     if (!member && !isAdminMod) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -2369,7 +2613,10 @@ messagingRouter.delete(
       | Record<string, unknown>
       | undefined;
     if (!msg) {
-      res.status(404).json({ error: 'Message not found' });
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'الرسالة المطلوبة غير موجودة.',
+        overrideEn: 'Message not found.',
+      });
       return;
     }
 
@@ -2385,7 +2632,10 @@ messagingRouter.delete(
     }
 
     if (msg.sender_id !== uid && !isAdminMod) {
-      res.status(403).json({ error: 'You can only delete your own messages for everyone' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'يمكنك حذف رسائلك الخاصة للجميع فقط.',
+        overrideEn: 'You can only delete your own messages for everyone.',
+      });
       return;
     }
 
@@ -2437,15 +2687,24 @@ messagingRouter.get(
       ]);
 
       if (!member && !isAdminMod) {
-        res.status(403).json({ error: 'Not a participant' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'لست مشاركاً في هذه المحادثة.',
+          overrideEn: 'You are not a participant in this conversation.',
+        });
         return;
       }
       if (!msg || !conv) {
-        res.status(404).json({ error: 'Message not found' });
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'الرسالة المطلوبة غير موجودة.',
+          overrideEn: 'Message not found.',
+        });
         return;
       }
       if (msg.sender_id !== uid && !isAdminMod) {
-        res.status(403).json({ error: 'Message info is only available to the sender' });
+        sendSmartError(res, 403, 'PERMISSION_DENIED', {
+          overrideAr: 'تفاصيل التسليم والقراءة متاحة لمرسل الرسالة فقط.',
+          overrideEn: 'Message delivery and read info is only available to the sender.',
+        });
         return;
       }
 
@@ -2485,7 +2744,10 @@ messagingRouter.get(
 
     const member = db.prepare('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?').get(conversationId, uid);
     if (!member && !isAdminMod) {
-      res.status(403).json({ error: 'Not a participant' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'لست مشاركاً في هذه المحادثة.',
+        overrideEn: 'You are not a participant in this conversation.',
+      });
       return;
     }
 
@@ -2499,11 +2761,17 @@ messagingRouter.get(
       .get(messageId, conversationId) as Record<string, unknown> | undefined;
 
     if (!msg || !conv) {
-      res.status(404).json({ error: 'Message not found' });
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'الرسالة المطلوبة غير موجودة.',
+        overrideEn: 'Message not found.',
+      });
       return;
     }
     if (msg.sender_id !== uid && !isAdminMod) {
-      res.status(403).json({ error: 'Message info is only available to the sender' });
+      sendSmartError(res, 403, 'PERMISSION_DENIED', {
+        overrideAr: 'تفاصيل التسليم والقراءة متاحة لمرسل الرسالة فقط.',
+        overrideEn: 'Message delivery and read info is only available to the sender.',
+      });
       return;
     }
 

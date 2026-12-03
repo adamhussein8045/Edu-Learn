@@ -12,9 +12,9 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext';
-import { apiFetch } from '../../../lib/api';
+import { apiFetch, getApiFieldError } from '../../../lib/api';
 import { ConfirmDialog } from '../../../components/common/ConfirmDialog';
-import { LoadingSkeleton } from '../../../components/common/States';
+import { ErrorBanner, FieldError, LoadingSkeleton } from '../../../components/common/States';
 
 interface ManagedUserRow {
   id: string;
@@ -58,6 +58,7 @@ export function SuperAdminUsersTab({
   });
   const [pendingTeachers, setPendingTeachers] = useState<PendingTeacherRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [q, setQ] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
@@ -72,6 +73,8 @@ export function SuperAdminUsersTab({
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<'student' | 'teacher' | 'parent' | 'teaching_assistant' | 'admin' | 'super_admin'>('student');
   const [newStatus, setNewStatus] = useState<'active' | 'inactive' | 'suspended'>('active');
+  const [createErrors, setCreateErrors] = useState<Record<string, string>>({});
+  const [createFormError, setCreateFormError] = useState<unknown>(null);
 
   const [detailData, setDetailData] = useState<{
     user: ManagedUserRow & { bio?: string };
@@ -89,12 +92,15 @@ export function SuperAdminUsersTab({
     teacherStatus: 'none',
     bio: '',
   });
+  const [editErrors, setEditErrors] = useState<Record<string, string>>({});
+  const [editFormError, setEditFormError] = useState<unknown>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<ManagedUserRow | null>(null);
   const [busy, setBusy] = useState(false);
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const qs = new URLSearchParams({
         page: String(page),
@@ -119,11 +125,11 @@ export function SuperAdminUsersTab({
       setStats(res.stats);
       setPendingTeachers(eduRes.pendingTeachers || []);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load users', 'error');
+      setLoadError(err);
     } finally {
       setLoading(false);
     }
-  }, [page, sortField, sortDir, q, roleFilter, statusFilter, notify]);
+  }, [page, sortField, sortDir, q, roleFilter, statusFilter]);
 
   useEffect(() => {
     loadUsers();
@@ -140,13 +146,30 @@ export function SuperAdminUsersTab({
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCreateFormError(null);
+    const nextErrors: Record<string, string> = {};
+    if (newFullName.trim().length < 2) {
+      nextErrors.fullName = lang === 'ar' ? 'الاسم الكامل يجب أن يكون حرفين على الأقل.' : 'Full name must be at least 2 characters.';
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail.trim())) {
+      nextErrors.email = lang === 'ar' ? 'يرجى إدخال بريد إلكتروني صحيح.' : 'Please enter a valid email address.';
+    }
+    if (newPassword.length < 8) {
+      nextErrors.password = lang === 'ar' ? 'كلمة المرور يجب أن تكون 8 أحرف على الأقل.' : 'Password must be at least 8 characters.';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setCreateErrors(nextErrors);
+      return;
+    }
+    setCreateErrors({});
+
     setBusy(true);
     try {
       await apiFetch('/api/super-admin/users', {
         method: 'POST',
         body: JSON.stringify({
-          fullName: newFullName,
-          email: newEmail,
+          fullName: newFullName.trim(),
+          email: newEmail.trim(),
           password: newPassword,
           role: newRole,
           accountStatus: newStatus,
@@ -160,7 +183,14 @@ export function SuperAdminUsersTab({
       await loadUsers();
       onMutated?.();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to create user', 'error');
+      setCreateFormError(err);
+      const serverErrs: Record<string, string> = {};
+      for (const k of ['fullName', 'email', 'password']) {
+        const msg = getApiFieldError(err, k, lang);
+        if (msg) serverErrs[k] = msg;
+      }
+      if (Object.keys(serverErrs).length > 0) setCreateErrors(serverErrs);
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -171,13 +201,15 @@ export function SuperAdminUsersTab({
       const res = await apiFetch<NonNullable<typeof detailData>>(`/api/super-admin/users/${userId}`);
       setDetailData(res);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not load user details', 'error');
+      notify(err, 'error');
     }
   };
 
   const openEdit = async (u: ManagedUserRow) => {
     try {
       const res = await apiFetch<{ user: ManagedUserRow & { bio?: string } }>(`/api/super-admin/users/${u.id}`);
+      setEditErrors({});
+      setEditFormError(null);
       setEditingUser(u);
       setEditForm({
         fullName: res.user.full_name,
@@ -188,31 +220,43 @@ export function SuperAdminUsersTab({
         bio: res.user.bio || '',
       });
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to open editor', 'error');
+      notify(err, 'error');
     }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
+    setEditFormError(null);
+    if (editForm.fullName.trim().length < 2) {
+      setEditErrors({
+        fullName: lang === 'ar' ? 'الاسم الكامل يجب أن يكون حرفين على الأقل.' : 'Full name must be at least 2 characters.',
+      });
+      return;
+    }
+    setEditErrors({});
     setBusy(true);
     try {
       await apiFetch(`/api/super-admin/users/${editingUser.id}`, {
         method: 'PATCH',
-        body: JSON.stringify(editForm),
+        body: JSON.stringify({ ...editForm, fullName: editForm.fullName.trim() }),
       });
       setEditingUser(null);
       notify(lang === 'ar' ? 'تم تحديث بيانات المستخدم' : 'User updated successfully', 'success');
       await loadUsers();
       onMutated?.();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to update user', 'error');
+      setEditFormError(err);
+      const nameErr = getApiFieldError(err, 'fullName', lang);
+      if (nameErr) setEditErrors({ fullName: nameErr });
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
   };
 
   const handleQuickStatus = async (u: ManagedUserRow, accountStatus: 'active' | 'inactive' | 'suspended') => {
+    setBusy(true);
     try {
       await apiFetch(`/api/super-admin/users/${u.id}`, {
         method: 'PATCH',
@@ -225,7 +269,9 @@ export function SuperAdminUsersTab({
       await loadUsers();
       onMutated?.();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Status update failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -239,13 +285,14 @@ export function SuperAdminUsersTab({
       await loadUsers();
       onMutated?.();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to delete user', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
   };
 
   const decideTeacher = async (teacherId: string, status: 'approved' | 'rejected') => {
+    setBusy(true);
     try {
       await apiFetch(`/api/admin/teachers/${teacherId}/decision`, {
         method: 'POST',
@@ -258,7 +305,9 @@ export function SuperAdminUsersTab({
       await loadUsers();
       onMutated?.();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Action failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -307,16 +356,18 @@ export function SuperAdminUsersTab({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => decideTeacher(pt.id, 'approved')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-60"
                   >
                     <Check className="w-3.5 h-3.5" />
                     <span>{lang === 'ar' ? 'اعتماد' : 'Approve'}</span>
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => decideTeacher(pt.id, 'rejected')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-600 text-white font-semibold disabled:opacity-60"
                   >
                     <X className="w-3.5 h-3.5" />
                     <span>{lang === 'ar' ? 'رفض' : 'Reject'}</span>
@@ -410,6 +461,8 @@ export function SuperAdminUsersTab({
         {/* Users Table */}
         {loading ? (
           <LoadingSkeleton rows={4} />
+        ) : loadError ? (
+          <ErrorBanner error={loadError} onRetry={loadUsers} />
         ) : users.length === 0 ? (
           <p className="text-sm text-slate-500 py-6 text-center">
             {lang === 'ar' ? 'لا يوجد مستخدمون مطابقون للبحث.' : 'No users match the current filter.'}
@@ -483,20 +536,22 @@ export function SuperAdminUsersTab({
                               {u.account_status === 'active' ? (
                                 <button
                                   type="button"
+                                  disabled={busy}
                                   onClick={() => handleQuickStatus(u, 'suspended')}
                                   aria-label={`Suspend ${u.full_name}`}
                                   title={lang === 'ar' ? 'إيقاف الحساب' : 'Suspend Account'}
-                                  className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                                  className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50"
                                 >
                                   <UserX className="w-3.5 h-3.5" />
                                 </button>
                               ) : (
                                 <button
                                   type="button"
+                                  disabled={busy}
                                   onClick={() => handleQuickStatus(u, 'active')}
                                   aria-label={`Activate ${u.full_name}`}
                                   title={lang === 'ar' ? 'تفعيل الحساب' : 'Activate Account'}
-                                  className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                                  className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50"
                                 >
                                   <UserCheck className="w-3.5 h-3.5" />
                                 </button>
@@ -552,6 +607,7 @@ export function SuperAdminUsersTab({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
           <form
             onSubmit={handleCreateUser}
+            noValidate
             className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
@@ -562,31 +618,50 @@ export function SuperAdminUsersTab({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <input
-              required
-              minLength={2}
-              placeholder={lang === 'ar' ? 'الاسم الكامل' : 'Full Name'}
-              value={newFullName}
-              onChange={(e) => setNewFullName(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
-            <input
-              required
-              type="email"
-              placeholder={lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
-              value={newEmail}
-              onChange={(e) => setNewEmail(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
-            <input
-              required
-              type="password"
-              minLength={8}
-              placeholder={lang === 'ar' ? 'كلمة المرور (8+ أحرف)' : 'Password (min 8 chars)'}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
+            {Boolean(createFormError) && <ErrorBanner error={createFormError} />}
+            <div>
+              <input
+                required
+                minLength={2}
+                placeholder={lang === 'ar' ? 'الاسم الكامل' : 'Full Name'}
+                value={newFullName}
+                onChange={(e) => {
+                  setNewFullName(e.target.value);
+                  setCreateErrors((prev) => ({ ...prev, fullName: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={createErrors.fullName} />
+            </div>
+            <div>
+              <input
+                required
+                type="email"
+                placeholder={lang === 'ar' ? 'البريد الإلكتروني' : 'Email'}
+                value={newEmail}
+                onChange={(e) => {
+                  setNewEmail(e.target.value);
+                  setCreateErrors((prev) => ({ ...prev, email: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={createErrors.email} />
+            </div>
+            <div>
+              <input
+                required
+                type="password"
+                minLength={8}
+                placeholder={lang === 'ar' ? 'كلمة المرور (8+ أحرف)' : 'Password (min 8 chars)'}
+                value={newPassword}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  setCreateErrors((prev) => ({ ...prev, password: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={createErrors.password} />
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <select
                 value={newRole}
@@ -665,6 +740,7 @@ export function SuperAdminUsersTab({
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
           <form
             onSubmit={handleSaveEdit}
+            noValidate
             className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
@@ -675,15 +751,20 @@ export function SuperAdminUsersTab({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {Boolean(editFormError) && <ErrorBanner error={editFormError} />}
             <div className="space-y-3 text-xs">
               <div>
                 <label className="block font-semibold mb-1">{lang === 'ar' ? 'الاسم الكامل' : 'Full Name'}</label>
                 <input
                   required
                   value={editForm.fullName}
-                  onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })}
+                  onChange={(e) => {
+                    setEditForm({ ...editForm, fullName: e.target.value });
+                    setEditErrors((prev) => ({ ...prev, fullName: '' }));
+                  }}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800"
                 />
+                <FieldError message={editErrors.fullName} />
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>

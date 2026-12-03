@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { apiFetch } from '../../lib/api';
+import { ErrorBanner, LoadingSkeleton } from '../../components/common/States';
+import { buildSmartErrorPayload } from '../../shared/errorCatalog';
 
 interface NotificationRow {
   id: string;
@@ -33,6 +35,12 @@ interface NotificationRow {
   created_at: string;
 }
 
+function getRoleDashboardPath(role: string): string {
+  if (role === 'super_admin') return '/super-admin';
+  if (role === 'admin') return '/admin';
+  return `/dashboard/${role}`;
+}
+
 export function ProtectedRoute({
   children,
   allowedRoles,
@@ -40,50 +48,72 @@ export function ProtectedRoute({
   children: React.ReactNode;
   allowedRoles?: string[];
 }) {
-  const { user } = useApp();
-  if (!user) return <Navigate to="/login" replace />;
-  if (allowedRoles && !allowedRoles.includes(user.role)) {
-    const fallback =
-      user.role === 'super_admin'
-        ? '/super-admin'
-        : user.role === 'admin'
-        ? '/admin'
-        : `/dashboard/${user.role}`;
-    return <Navigate to={fallback} replace />;
+  const { user, authReady, lang } = useApp();
+
+  if (!authReady) {
+    return (
+      <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-10">
+        <LoadingSkeleton rows={5} />
+      </div>
+    );
   }
+
+  if (!user) return <Navigate to="/login" replace />;
+
+  if (allowedRoles && !allowedRoles.includes(user.role)) {
+    const fallback = getRoleDashboardPath(user.role);
+    return (
+      <div className="max-w-2xl w-full mx-auto px-4 sm:px-6 py-12 space-y-4">
+        <ErrorBanner error={buildSmartErrorPayload('PERMISSION_DENIED')} />
+        <div>
+          <Link
+            to={fallback}
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold hover:bg-[#1254D4] transition-colors"
+          >
+            {lang === 'ar' ? 'الانتقال إلى لوحة التحكم الخاصة بي' : 'Go to My Dashboard'}
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   return <>{children}</>;
 }
 
 export function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const { user, lang, t, logout, addWsListener } = useApp();
+  const { user, authReady, lang, t, logout, addWsListener, notify } = useApp();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationRow[]>([]);
   const [notifOpen, setNotifOpen] = useState(false);
 
   const loadNotifications = () => {
-    if (!user) return;
+    if (!authReady || !user) return;
     apiFetch<{ notifications: NotificationRow[] }>('/api/notifications')
       .then((res) => setNotifications(res.notifications))
       .catch(() => {});
   };
 
   useEffect(() => {
+    if (!authReady || !user) return;
     loadNotifications();
     const unsub = addWsListener((event) => {
       if (event === 'notification:new') loadNotifications();
     });
     return unsub;
-  }, [user?.id]);
+  }, [authReady, user?.id]);
+
+  if (!authReady) {
+    return (
+      <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-10">
+        <LoadingSkeleton rows={5} />
+      </div>
+    );
+  }
 
   if (!user) return <Navigate to="/login" replace />;
 
-  const overviewPath =
-    user.role === 'super_admin'
-      ? '/super-admin'
-      : user.role === 'admin'
-      ? '/admin'
-      : `/dashboard/${user.role}`;
+  const overviewPath = getRoleDashboardPath(user.role);
 
   const links: Array<{ to: string; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { to: overviewPath, label: t.sidebar.overview, icon: LayoutDashboard },
@@ -110,8 +140,12 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   const unreadCount = notifications.filter((n) => n.is_read === 0).length;
 
   const markAllRead = async () => {
-    await apiFetch('/api/notifications/mark-read', { method: 'POST' });
-    setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+    try {
+      await apiFetch('/api/notifications/mark-read', { method: 'POST' });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: 1 })));
+    } catch (err) {
+      notify(err, 'error');
+    }
   };
 
   const sidebarContent = (

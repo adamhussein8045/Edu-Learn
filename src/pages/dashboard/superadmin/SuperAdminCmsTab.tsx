@@ -16,9 +16,10 @@ import {
   Upload,
 } from 'lucide-react';
 import { useApp, type FaqItem } from '../../../context/AppContext';
-import { apiFetch } from '../../../lib/api';
+import { apiFetch, validateUploadFile } from '../../../lib/api';
+import { UPLOAD_POLICIES } from '../../../shared/errorCatalog';
 import { ConfirmDialog } from '../../../components/common/ConfirmDialog';
-import { LoadingSkeleton } from '../../../components/common/States';
+import { ErrorBanner, FieldError, LoadingSkeleton } from '../../../components/common/States';
 import type {
   AnnouncementBanner,
   NavigationItem,
@@ -32,7 +33,9 @@ export function SuperAdminCmsTab() {
   const { lang, t, notify, refreshCms, faqItems: currentFaqItems } = useApp();
   const [subTab, setSubTab] = useState<'branding' | 'announcements' | 'navigation' | 'pages' | 'sections' | 'content' | 'revisions'>('branding');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const [brandUploadError, setBrandUploadError] = useState('');
 
   // Branding state
   const [branding, setBranding] = useState({
@@ -111,6 +114,7 @@ export function SuperAdminCmsTab() {
 
   const loadAllCms = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const [sRes, aRes, nRes, pRes, secRes, cRes, rRes] = await Promise.all([
         apiFetch<{ settings: SiteSettings | null }>('/api/super-admin/site-settings'),
@@ -157,17 +161,27 @@ export function SuperAdminCmsTab() {
       setRevisions(rRes.revisions || []);
       setFaqDraft(currentFaqItems);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to load CMS data', 'error');
+      setLoadError(err);
     } finally {
       setLoading(false);
     }
-  }, [notify, currentFaqItems]);
+  }, [currentFaqItems]);
 
   useEffect(() => {
     loadAllCms();
   }, [loadAllCms]);
 
   const handleUploadBrandAsset = async (file: File, target: 'logoUrl' | 'faviconUrl') => {
+    setBrandUploadError('');
+    const policy = target === 'logoUrl' ? UPLOAD_POLICIES.ADMIN_LOGO : UPLOAD_POLICIES.ADMIN_FAVICON;
+    const check = validateUploadFile(file, policy, lang);
+    if (!check.valid) {
+      const msg = check.hint ? `${check.error} ${check.hint}` : check.error || '';
+      setBrandUploadError(msg);
+      notify(check.error || msg, 'error', check.hint);
+      return;
+    }
+
     const fd = new FormData();
     fd.append('file', file);
     fd.append('folder', 'branding');
@@ -179,7 +193,7 @@ export function SuperAdminCmsTab() {
       setBranding((prev) => ({ ...prev, [target]: res.asset.file_url }));
       notify(lang === 'ar' ? 'تم رفع الصورة وتحديث الرابط — احفظ الإعدادات لتطبيقها' : 'Uploaded! Click Save Branding to apply.', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Upload failed', 'error');
+      notify(err, 'error');
     }
   };
 
@@ -195,7 +209,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم حفظ الهوية والإعدادات بنجاح' : 'Branding & appearance saved live', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to save branding', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -232,7 +246,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم حفظ الإعلان' : 'Announcement saved', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -268,7 +282,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم تحديث روابط التنقل' : 'Navigation updated', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -302,7 +316,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم حفظ الصفحة' : 'Page saved', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -360,7 +374,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم حفظ القسم' : 'Section saved', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -372,12 +386,16 @@ export function SuperAdminCmsTab() {
     const reordered = [...list];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(target, 0, moved);
-    await apiFetch('/api/super-admin/sections/reorder', {
-      method: 'POST',
-      body: JSON.stringify({ orderedIds: reordered.map((s) => s.id) }),
-    });
-    await refreshCms();
-    await loadAllCms();
+    try {
+      await apiFetch('/api/super-admin/sections/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds: reordered.map((s) => s.id) }),
+      });
+      await refreshCms();
+      await loadAllCms();
+    } catch (err) {
+      notify(err, 'error');
+    }
   };
 
   const handleSaveContentKey = async (key: string, groupName: string, elementType: SiteContentItem['element_type'], valueAr: string, valueEn: string) => {
@@ -391,7 +409,7 @@ export function SuperAdminCmsTab() {
       notify(lang === 'ar' ? 'تم حفظ النص' : 'Content updated', 'success');
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
@@ -407,9 +425,19 @@ export function SuperAdminCmsTab() {
       await refreshCms();
       notify(lang === 'ar' ? 'تم تحديث الأسئلة الشائعة' : 'FAQ updated', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const runCmsAction = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      await refreshCms();
+      await loadAllCms();
+    } catch (err) {
+      notify(err, 'error');
     }
   };
 
@@ -422,13 +450,14 @@ export function SuperAdminCmsTab() {
       await refreshCms();
       await loadAllCms();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Operation failed', 'error');
+      notify(err, 'error');
     } finally {
       setBusy(false);
     }
   };
 
   if (loading) return <LoadingSkeleton rows={5} />;
+  if (loadError) return <ErrorBanner error={loadError} onRetry={loadAllCms} />;
 
   const pageSections = sections
     .filter((s) => s.page_slug === sectionPageFilter)
@@ -593,6 +622,7 @@ export function SuperAdminCmsTab() {
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
+                        e.target.value = '';
                         if (f) void handleUploadBrandAsset(f, 'logoUrl');
                       }}
                     />
@@ -637,14 +667,16 @@ export function SuperAdminCmsTab() {
                 <span>{lang === 'ar' ? 'رفع Favicon' : 'Upload Favicon'}</span>
                 <input
                   type="file"
-                  accept="image/png,image/webp,image/x-icon,image/svg+xml"
+                  accept="image/png,image/webp,image/x-icon,image/vnd.microsoft.icon,image/svg+xml"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
+                    e.target.value = '';
                     if (f) void handleUploadBrandAsset(f, 'faviconUrl');
                   }}
                 />
               </label>
+              <FieldError message={brandUploadError} />
 
               <div className="grid grid-cols-2 gap-3 pt-2">
                 <div>
@@ -829,7 +861,7 @@ export function SuperAdminCmsTab() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => apiFetch(`/api/super-admin/announcements/${a.id}/restore`, { method: 'POST' }).then(() => { refreshCms(); loadAllCms(); })}
+                        onClick={() => void runCmsAction(() => apiFetch(`/api/super-admin/announcements/${a.id}/restore`, { method: 'POST' }))}
                         className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
                       >
                         {lang === 'ar' ? 'استعادة' : 'Restore'}
@@ -933,7 +965,7 @@ export function SuperAdminCmsTab() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => apiFetch(`/api/super-admin/navigation/${nav.id}/restore`, { method: 'POST' }).then(() => { refreshCms(); loadAllCms(); })}
+                      onClick={() => void runCmsAction(() => apiFetch(`/api/super-admin/navigation/${nav.id}/restore`, { method: 'POST' }))}
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
                     >
                       {lang === 'ar' ? 'استعادة' : 'Restore'}
@@ -1044,7 +1076,7 @@ export function SuperAdminCmsTab() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => apiFetch(`/api/super-admin/pages/${p.id}/restore`, { method: 'POST' }).then(() => { refreshCms(); loadAllCms(); })}
+                      onClick={() => void runCmsAction(() => apiFetch(`/api/super-admin/pages/${p.id}/restore`, { method: 'POST' }))}
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
                     >
                       {lang === 'ar' ? 'استعادة' : 'Restore'}
@@ -1211,25 +1243,27 @@ export function SuperAdminCmsTab() {
                   <button
                     type="button"
                     onClick={() =>
-                      apiFetch(`/api/super-admin/sections/${sec.id}`, {
-                        method: 'PUT',
-                        body: JSON.stringify({
-                          titleAr: sec.title_ar,
-                          titleEn: sec.title_en,
-                          subtitleAr: sec.subtitle_ar,
-                          subtitleEn: sec.subtitle_en,
-                          bodyAr: sec.body_ar,
-                          bodyEn: sec.body_en,
-                          ctaLabelAr: sec.cta_label_ar,
-                          ctaLabelEn: sec.cta_label_en,
-                          ctaHref: sec.cta_href,
-                          backgroundStyle: sec.background_style,
-                          layoutVariant: sec.layout_variant,
-                          imageUrl: sec.image_url || null,
-                          sortOrder: sec.sort_order,
-                          isVisible: !sec.is_visible,
-                        }),
-                      }).then(() => { refreshCms(); loadAllCms(); })
+                      void runCmsAction(() =>
+                        apiFetch(`/api/super-admin/sections/${sec.id}`, {
+                          method: 'PUT',
+                          body: JSON.stringify({
+                            titleAr: sec.title_ar,
+                            titleEn: sec.title_en,
+                            subtitleAr: sec.subtitle_ar,
+                            subtitleEn: sec.subtitle_en,
+                            bodyAr: sec.body_ar,
+                            bodyEn: sec.body_en,
+                            ctaLabelAr: sec.cta_label_ar,
+                            ctaLabelEn: sec.cta_label_en,
+                            ctaHref: sec.cta_href,
+                            backgroundStyle: sec.background_style,
+                            layoutVariant: sec.layout_variant,
+                            imageUrl: sec.image_url || null,
+                            sortOrder: sec.sort_order,
+                            isVisible: !sec.is_visible,
+                          }),
+                        })
+                      )
                     }
                     className="p-1.5 rounded-lg border"
                     aria-label={sec.is_visible ? 'Hide section' : 'Show section'}
@@ -1257,7 +1291,7 @@ export function SuperAdminCmsTab() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => apiFetch(`/api/super-admin/sections/${sec.id}/restore`, { method: 'POST' }).then(() => { refreshCms(); loadAllCms(); })}
+                      onClick={() => void runCmsAction(() => apiFetch(`/api/super-admin/sections/${sec.id}/restore`, { method: 'POST' }))}
                       className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
                     >
                       {lang === 'ar' ? 'استعادة' : 'Restore'}

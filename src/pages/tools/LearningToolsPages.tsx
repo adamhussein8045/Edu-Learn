@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Flag, Heart, Plus, RotateCw, Trash2 } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { apiFetch, getFriendlyClientError, validateUploadFile } from '../../lib/api';
+import { UPLOAD_POLICIES } from '../../shared/errorCatalog';
+import { EmptyState, ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminEditShortcut } from '../../components/common/ConfirmDialog';
 
 // ==========================================
@@ -20,20 +21,27 @@ export function FlashcardsPage() {
   const [back, setBack] = useState('');
   const [reviewIdx, setReviewIdx] = useState<number | null>(null);
   const [showBack, setShowBack] = useState(false);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [deckError, setDeckError] = useState<string | null>(null);
+  const [cardError, setCardError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const loadDecks = () => {
+    setLoadError(null);
     apiFetch<{ decks: typeof decks }>('/api/flashcards/decks')
       .then((res) => {
         setDecks(res.decks);
         if (!selectedDeckId && res.decks[0]) setSelectedDeckId(res.decks[0].id);
       })
-      .catch(() => {});
+      .catch((err) => {
+        setLoadError(err);
+      });
   };
 
   const loadCards = (deckId: string) => {
     apiFetch<{ cards: typeof cards }>(`/api/flashcards/decks/${deckId}/cards`)
       .then((res) => setCards(res.cards))
-      .catch(() => {});
+      .catch((err) => notify(err, 'error'));
   };
 
   useEffect(() => {
@@ -46,49 +54,95 @@ export function FlashcardsPage() {
 
   const handleCreateDeck = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/flashcards/decks', {
-      method: 'POST',
-      body: JSON.stringify({ title: newDeckTitle, subject: newDeckSubject }),
-    });
-    setNewDeckTitle('');
-    setNewDeckSubject('');
-    notify(lang === 'ar' ? 'تم إنشاء المجموعة' : 'Deck created', 'success');
-    loadDecks();
+    if (!newDeckTitle.trim()) {
+      setDeckError(lang === 'ar' ? 'يرجى إدخال عنوان للمجموعة.' : 'Please enter a deck title.');
+      return;
+    }
+    setDeckError(null);
+    setBusy(true);
+    try {
+      await apiFetch('/api/flashcards/decks', {
+        method: 'POST',
+        body: JSON.stringify({ title: newDeckTitle.trim(), subject: newDeckSubject.trim() }),
+      });
+      setNewDeckTitle('');
+      setNewDeckSubject('');
+      notify(lang === 'ar' ? 'تم إنشاء المجموعة' : 'Deck created', 'success');
+      loadDecks();
+    } catch (err) {
+      const friendly = getFriendlyClientError(err, lang);
+      setDeckError(friendly.fieldErrors.title || friendly.message);
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleAddCard = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedDeckId) return;
-    await apiFetch(`/api/flashcards/decks/${selectedDeckId}/cards`, {
-      method: 'POST',
-      body: JSON.stringify({ front, back }),
-    });
-    setFront('');
-    setBack('');
-    loadCards(selectedDeckId);
-    loadDecks();
+    if (!front.trim() || !back.trim()) {
+      setCardError(
+        lang === 'ar'
+          ? 'يرجى إدخال السؤال (الوجه الأمامي) والإجابة (الوجه الخلفي).'
+          : 'Please enter both the front question and back answer.'
+      );
+      return;
+    }
+    setCardError(null);
+    setBusy(true);
+    try {
+      await apiFetch(`/api/flashcards/decks/${selectedDeckId}/cards`, {
+        method: 'POST',
+        body: JSON.stringify({ front: front.trim(), back: back.trim() }),
+      });
+      setFront('');
+      setBack('');
+      loadCards(selectedDeckId);
+      loadDecks();
+    } catch (err) {
+      const friendly = getFriendlyClientError(err, lang);
+      setCardError(friendly.fieldErrors.front || friendly.fieldErrors.back || friendly.message);
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleDeleteCard = async (cardId: string) => {
-    await apiFetch(`/api/flashcards/cards/${cardId}`, { method: 'DELETE' });
-    if (selectedDeckId) loadCards(selectedDeckId);
-    loadDecks();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/flashcards/cards/${cardId}`, { method: 'DELETE' });
+      if (selectedDeckId) loadCards(selectedDeckId);
+      loadDecks();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleReview = async (cardId: string, rating: 'again' | 'hard' | 'good' | 'easy') => {
-    await apiFetch(`/api/flashcards/cards/${cardId}/review`, {
-      method: 'POST',
-      body: JSON.stringify({ rating }),
-    });
-    setShowBack(false);
-    if (reviewIdx !== null && reviewIdx + 1 < cards.length) {
-      setReviewIdx(reviewIdx + 1);
-    } else {
-      setReviewIdx(null);
-      notify(lang === 'ar' ? 'انتهت جلسة المراجعة!' : 'Review session complete!', 'success');
+    setBusy(true);
+    try {
+      await apiFetch(`/api/flashcards/cards/${cardId}/review`, {
+        method: 'POST',
+        body: JSON.stringify({ rating }),
+      });
+      setShowBack(false);
+      if (reviewIdx !== null && reviewIdx + 1 < cards.length) {
+        setReviewIdx(reviewIdx + 1);
+      } else {
+        setReviewIdx(null);
+        notify(lang === 'ar' ? 'انتهت جلسة المراجعة!' : 'Review session complete!', 'success');
+      }
+      if (selectedDeckId) loadCards(selectedDeckId);
+      loadDecks();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
-    if (selectedDeckId) loadCards(selectedDeckId);
-    loadDecks();
   };
 
   return (
@@ -111,15 +165,19 @@ export function FlashcardsPage() {
         </button>
       </div>
 
+      {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadDecks} />}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-4 space-y-4">
-          <form onSubmit={handleCreateDeck} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+          <form noValidate onSubmit={handleCreateDeck} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
             <h2 className="text-sm font-bold">{lang === 'ar' ? 'مجموعة جديدة' : 'New Deck'}</h2>
             <input
-              required
               placeholder={lang === 'ar' ? 'عنوان المجموعة' : 'Deck title'}
               value={newDeckTitle}
-              onChange={(e) => setNewDeckTitle(e.target.value)}
+              onChange={(e) => {
+                setNewDeckTitle(e.target.value);
+                setDeckError(null);
+              }}
               className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
             />
             <input
@@ -128,8 +186,9 @@ export function FlashcardsPage() {
               onChange={(e) => setNewDeckSubject(e.target.value)}
               className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
             />
-            <button type="submit" className="w-full py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold">
-              {t.common.create}
+            <FieldError message={deckError} />
+            <button type="submit" disabled={busy} className="w-full py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60">
+              {busy ? t.common.loading : t.common.create}
             </button>
           </form>
 
@@ -177,8 +236,9 @@ export function FlashcardsPage() {
                       <button
                         key={r}
                         type="button"
+                        disabled={busy}
                         onClick={() => handleReview(cards[reviewIdx].id, r)}
-                        className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold hover:border-[#1769FF]"
+                        className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-semibold hover:border-[#1769FF] disabled:opacity-60"
                       >
                         {r.toUpperCase()}
                       </button>
@@ -198,7 +258,7 @@ export function FlashcardsPage() {
             </div>
           ) : (
             <>
-              <form onSubmit={handleAddCard} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+              <form noValidate onSubmit={handleAddCard} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-bold">{lang === 'ar' ? 'إضافة بطاقة يدوياً' : 'Add Card Manually'}</h2>
                   {cards.length > 0 && (
@@ -216,23 +276,28 @@ export function FlashcardsPage() {
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <input
-                    required
                     placeholder={lang === 'ar' ? 'الوجه الأمامي (السؤال / المصطلح)' : 'Front (Question / Term)'}
                     value={front}
-                    onChange={(e) => setFront(e.target.value)}
+                    onChange={(e) => {
+                      setFront(e.target.value);
+                      setCardError(null);
+                    }}
                     className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
                   />
                   <input
-                    required
                     placeholder={lang === 'ar' ? 'الوجه الخلفي (الإجابة)' : 'Back (Answer)'}
                     value={back}
-                    onChange={(e) => setBack(e.target.value)}
+                    onChange={(e) => {
+                      setBack(e.target.value);
+                      setCardError(null);
+                    }}
                     className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
                   />
                 </div>
-                <button type="submit" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold">
+                <FieldError message={cardError} />
+                <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60">
                   <Plus className="w-3.5 h-3.5" />
-                  <span>{lang === 'ar' ? 'إضافة بطاقة' : 'Add Card'}</span>
+                  <span>{busy ? t.common.loading : lang === 'ar' ? 'إضافة بطاقة' : 'Add Card'}</span>
                 </button>
               </form>
 
@@ -248,9 +313,10 @@ export function FlashcardsPage() {
                     </div>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => handleDeleteCard(card.id)}
                       aria-label={`Delete ${card.front}`}
-                      className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                      className="p-2 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -284,13 +350,21 @@ export function SmartProgressPage() {
     weeklyCompletions: Array<{ day: string; count: number }>;
   } | null>(null);
 
-  useEffect(() => {
+  const [loadError, setLoadError] = useState<unknown>(null);
+
+  const loadProgress = useCallback(() => {
+    setLoadError(null);
     const qs = targetUserId ? `?userId=${encodeURIComponent(targetUserId)}` : '';
     apiFetch<NonNullable<typeof data>>(`/api/progress/summary${qs}`)
       .then(setData)
-      .catch(() => {});
+      .catch((err) => setLoadError(err));
   }, [targetUserId]);
 
+  useEffect(() => {
+    loadProgress();
+  }, [loadProgress]);
+
+  if (!data && loadError) return <ErrorBanner error={loadError} onRetry={loadProgress} />;
   if (!data) return <LoadingSkeleton rows={4} />;
 
   return (
@@ -414,13 +488,16 @@ export function CareerRoadmapPage() {
     }>
   >([]);
 
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
   const interestOptions = ['coding', 'web', 'engineering', 'math', 'design', 'science', 'languages'];
 
   const loadRoadmaps = (selected: string[]) => {
+    setLoadError(null);
     const qs = selected.length > 0 ? `?interests=${encodeURIComponent(selected.join(','))}` : '';
     apiFetch<{ roadmaps: typeof roadmaps }>(`/api/roadmap${qs}`)
       .then((res) => setRoadmaps(res.roadmaps))
-      .catch(() => {});
+      .catch((err) => setLoadError(err));
   };
 
   useEffect(() => {
@@ -436,11 +513,18 @@ export function CareerRoadmapPage() {
       notify(lang === 'ar' ? 'سجل الدخول لحفظ تقدم المسار' : 'Sign in to track roadmap milestones', 'info');
       return;
     }
-    await apiFetch('/api/roadmap/milestone/toggle', {
-      method: 'POST',
-      body: JSON.stringify({ roadmapId, milestoneId }),
-    });
-    loadRoadmaps(interests);
+    setBusy(true);
+    try {
+      await apiFetch('/api/roadmap/milestone/toggle', {
+        method: 'POST',
+        body: JSON.stringify({ roadmapId, milestoneId }),
+      });
+      loadRoadmaps(interests);
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -475,7 +559,9 @@ export function CareerRoadmapPage() {
         </div>
       </div>
 
-      {roadmaps.length === 0 ? (
+      {Boolean(loadError) && roadmaps.length === 0 ? (
+        <ErrorBanner error={loadError} onRetry={() => loadRoadmaps(interests)} />
+      ) : roadmaps.length === 0 ? (
         <EmptyState title={t.common.empty} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -512,8 +598,9 @@ export function CareerRoadmapPage() {
                 <button
                   key={m.id}
                   type="button"
+                  disabled={busy}
                   onClick={() => toggleMilestone(rm.id, m.id)}
-                  className="w-full text-start flex items-center gap-2.5 text-sm py-1.5"
+                  className="w-full text-start flex items-center gap-2.5 text-sm py-1.5 disabled:opacity-60"
                 >
                   <CheckCircle2
                     className={`w-4 h-4 shrink-0 ${m.completed ? 'text-emerald-600' : 'text-slate-300 dark:text-slate-600'}`}
@@ -559,62 +646,155 @@ export function ProjectsPage() {
   const [file, setFile] = useState<File | null>(null);
   const [commentText, setCommentText] = useState<Record<string, string>>({});
   const [commentsMap, setCommentsMap] = useState<Record<string, Array<{ id: string; author_name: string; body: string }>>>({});
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [descError, setDescError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   const loadProjects = () => {
+    setLoadError(null);
     apiFetch<{ projects: typeof projects }>('/api/projects')
       .then((res) => setProjects(res.projects))
-      .catch(() => {});
+      .catch((err) => setLoadError(err));
   };
 
   useEffect(() => {
     loadProjects();
   }, []);
 
+  const handleAttachmentChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files?.[0] || null;
+    if (!selected) {
+      setFile(null);
+      setFileError(null);
+      return;
+    }
+    const check = validateUploadFile(selected, UPLOAD_POLICIES.PROJECT_ATTACHMENT, lang);
+    if (!check.valid) {
+      const msg = check.hint ? `${check.error} ${check.hint}` : check.error || '';
+      setFileError(msg);
+      notify(check.error || msg, 'error', check.hint);
+      setFile(null);
+      e.target.value = '';
+      return;
+    }
+    setFileError(null);
+    setFile(selected);
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    let hasError = false;
+    if (title.trim().length < 3) {
+      setTitleError(lang === 'ar' ? 'يجب أن يكون عنوان المشروع 3 أحرف على الأقل.' : 'Project title must be at least 3 characters.');
+      hasError = true;
+    } else {
+      setTitleError(null);
+    }
+    if (description.trim().length < 10) {
+      setDescError(lang === 'ar' ? 'يجب أن يكون وصف المشروع 10 أحرف على الأقل.' : 'Project description must be at least 10 characters.');
+      hasError = true;
+    } else {
+      setDescError(null);
+    }
+    if (file) {
+      const check = validateUploadFile(file, UPLOAD_POLICIES.PROJECT_ATTACHMENT, lang);
+      if (!check.valid) {
+        const msg = check.hint ? `${check.error} ${check.hint}` : check.error || '';
+        setFileError(msg);
+        notify(check.error || msg, 'error', check.hint);
+        hasError = true;
+      }
+    }
+    if (hasError) return;
+
     const fd = new FormData();
-    fd.append('title', title);
-    fd.append('description', description);
+    fd.append('title', title.trim());
+    fd.append('description', description.trim());
     fd.append('category', category);
     fd.append('visibility', visibility);
     if (file) fd.append('attachment', file);
 
+    setBusy(true);
     try {
       await apiFetch('/api/projects', { method: 'POST', body: fd });
       setTitle('');
       setDescription('');
       setFile(null);
+      setFileError(null);
       notify(lang === 'ar' ? 'تم نشر المشروع (+60 XP)' : 'Project published (+60 XP)', 'success');
       await refreshUser();
       loadProjects();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to create project', 'error');
+      const friendly = getFriendlyClientError(err, lang);
+      if (friendly.fieldErrors.title) setTitleError(friendly.fieldErrors.title);
+      if (friendly.fieldErrors.description) setDescError(friendly.fieldErrors.description);
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleLike = async (id: string) => {
     if (!user) return;
-    await apiFetch(`/api/projects/${id}/like`, { method: 'POST' });
-    loadProjects();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/projects/${id}/like`, { method: 'POST' });
+      loadProjects();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const loadComments = async (id: string) => {
-    const res = await apiFetch<{ comments: Array<{ id: string; author_name: string; body: string }> }>(
-      `/api/projects/${id}/comments`
-    );
-    setCommentsMap((prev) => ({ ...prev, [id]: res.comments }));
+    try {
+      const res = await apiFetch<{ comments: Array<{ id: string; author_name: string; body: string }> }>(
+        `/api/projects/${id}/comments`
+      );
+      setCommentsMap((prev) => ({ ...prev, [id]: res.comments }));
+    } catch (err) {
+      notify(err, 'error');
+    }
   };
 
   const handleComment = async (id: string) => {
     const body = commentText[id]?.trim();
-    if (!body) return;
-    await apiFetch(`/api/projects/${id}/comments`, {
-      method: 'POST',
-      body: JSON.stringify({ body }),
-    });
-    setCommentText((prev) => ({ ...prev, [id]: '' }));
-    loadComments(id);
-    loadProjects();
+    if (!body) {
+      notify(lang === 'ar' ? 'اكتب تعليقاً قبل الإرسال.' : 'Write a comment before submitting.', 'error');
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/projects/${id}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ body }),
+      });
+      setCommentText((prev) => ({ ...prev, [id]: '' }));
+      loadComments(id);
+      loadProjects();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReportProject = async (id: string) => {
+    setBusy(true);
+    try {
+      await apiFetch('/api/reports', {
+        method: 'POST',
+        body: JSON.stringify({ targetType: 'project', targetId: id, reason: 'Reported project' }),
+      });
+      notify(lang === 'ar' ? 'تم إرسال البلاغ للمراجعة' : 'Report submitted for review', 'info');
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -626,6 +806,7 @@ export function ProjectsPage() {
 
       {user && (
         <form
+          noValidate
           onSubmit={handleCreate}
           className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
         >
@@ -633,18 +814,22 @@ export function ProjectsPage() {
             {lang === 'ar' ? 'إضافة مشروع طلابي جديد' : 'Add Student Project'}
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <input
-              required
-              minLength={3}
-              placeholder={lang === 'ar' ? 'عنوان المشروع' : 'Project title'}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
+            <div>
+              <input
+                placeholder={lang === 'ar' ? 'عنوان المشروع' : 'Project title'}
+                value={title}
+                onChange={(e) => {
+                  setTitle(e.target.value);
+                  setTitleError(null);
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={titleError} />
+            </div>
             <select
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm h-10"
             >
               <option value="Programming">Programming</option>
               <option value="Engineering">Engineering</option>
@@ -654,36 +839,50 @@ export function ProjectsPage() {
             <select
               value={visibility}
               onChange={(e) => setVisibility(e.target.value as 'public' | 'private')}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm h-10"
             >
               <option value="public">{lang === 'ar' ? 'عام' : 'Public'}</option>
               <option value="private">{lang === 'ar' ? 'خاص' : 'Private'}</option>
             </select>
           </div>
-          <textarea
-            required
-            minLength={10}
-            rows={2}
-            placeholder={lang === 'ar' ? 'وصف المشروع والأدوات المستخدمة' : 'Project description'}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-          />
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp,application/pdf"
-              onChange={(e) => setFile(e.target.files?.[0] || null)}
-              className="text-xs"
+          <div>
+            <textarea
+              rows={2}
+              placeholder={lang === 'ar' ? 'وصف المشروع والأدوات المستخدمة' : 'Project description'}
+              value={description}
+              onChange={(e) => {
+                setDescription(e.target.value);
+                setDescError(null);
+              }}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
             />
-            <button type="submit" className="px-5 py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold">
-              {lang === 'ar' ? 'نشر المشروع' : 'Publish Project'}
+            <FieldError message={descError} />
+          </div>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,application/pdf"
+                onChange={handleAttachmentChange}
+                className="text-xs"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                {lang === 'ar'
+                  ? `الصيغ المسموحة: ${UPLOAD_POLICIES.PROJECT_ATTACHMENT.acceptedFormatsAr} (بحد أقصى ${UPLOAD_POLICIES.PROJECT_ATTACHMENT.maxSizeMb} ميجابايت)`
+                  : `Accepted: ${UPLOAD_POLICIES.PROJECT_ATTACHMENT.acceptedFormatsEn} (max ${UPLOAD_POLICIES.PROJECT_ATTACHMENT.maxSizeMb} MB)`}
+              </p>
+              <FieldError message={fileError} />
+            </div>
+            <button type="submit" disabled={busy} className="px-5 py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60">
+              {busy ? t.common.loading : lang === 'ar' ? 'نشر المشروع' : 'Publish Project'}
             </button>
           </div>
         </form>
       )}
 
-      {projects.length === 0 ? (
+      {Boolean(loadError) && projects.length === 0 ? (
+        <ErrorBanner error={loadError} onRetry={loadProjects} />
+      ) : projects.length === 0 ? (
         <EmptyState title={t.common.empty} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -716,7 +915,7 @@ export function ProjectsPage() {
 
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 text-xs">
                 <div className="flex items-center gap-4">
-                  <button type="button" onClick={() => handleLike(p.id)} className="inline-flex items-center gap-1 hover:text-red-600">
+                  <button type="button" disabled={busy} onClick={() => handleLike(p.id)} className="inline-flex items-center gap-1 hover:text-red-600 disabled:opacity-60">
                     <Heart className="w-4 h-4" />
                     <span className="tabular-nums">{p.likes_count}</span>
                   </button>
@@ -727,14 +926,10 @@ export function ProjectsPage() {
                 {user && (
                   <button
                     type="button"
+                    disabled={busy}
                     aria-label={`Report ${p.title}`}
-                    onClick={() =>
-                      apiFetch('/api/reports', {
-                        method: 'POST',
-                        body: JSON.stringify({ targetType: 'project', targetId: p.id, reason: 'Reported project' }),
-                      }).then(() => notify(lang === 'ar' ? 'تم إرسال البلاغ' : 'Reported', 'info'))
-                    }
-                    className="text-amber-600 hover:underline inline-flex items-center gap-1"
+                    onClick={() => handleReportProject(p.id)}
+                    className="text-amber-600 hover:underline inline-flex items-center gap-1 disabled:opacity-60"
                   >
                     <Flag className="w-3.5 h-3.5" />
                   </button>
@@ -758,8 +953,9 @@ export function ProjectsPage() {
                       />
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => handleComment(p.id)}
-                        className="px-3 py-1.5 rounded-lg bg-[#1769FF] text-white text-xs font-semibold"
+                        className="px-3 py-1.5 rounded-lg bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60"
                       >
                         {t.common.submit}
                       </button>

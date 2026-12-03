@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { apiFetch } from '../../lib/api';
-import { LoadingSkeleton } from '../../components/common/States';
+import { ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminUsersTab } from './superadmin/SuperAdminUsersTab';
 import { SuperAdminCmsTab } from './superadmin/SuperAdminCmsTab';
 import { SuperAdminEducationTab, SuperAdminMediaTab } from './superadmin/SuperAdminMediaAndEduTab';
@@ -48,6 +48,8 @@ export function AdminDashboardPage() {
       manage_live_attendance: number | boolean;
     }>;
   } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [cmsPages, setCmsPages] = useState<Array<{ slug: string; status: string; draft_content_json: string; published_content_json: string }>>([]);
   const [cmsRevisions, setCmsRevisions] = useState<Array<{ id: string; slug: string; editor_name: string; created_at: string }>>([]);
@@ -56,11 +58,16 @@ export function AdminDashboardPage() {
 
   const [newTerm, setNewTerm] = useState('');
   const [newTermLang, setNewTermLang] = useState<'ar' | 'en'>('ar');
+  const [termError, setTermError] = useState('');
   const [newCatSlug, setNewCatSlug] = useState('');
   const [newCatAr, setNewCatAr] = useState('');
   const [newCatEn, setNewCatEn] = useState('');
+  const [catError, setCatError] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const loadAdmin = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     Promise.all([
       apiFetch<NonNullable<typeof overview>>('/api/admin/overview'),
       apiFetch<{ pages: typeof cmsPages; revisions: typeof cmsRevisions }>('/api/admin/cms'),
@@ -71,88 +78,155 @@ export function AdminDashboardPage() {
         setCmsRevisions(cms.revisions || []);
         const sitePage = (cms.pages || []).find((p) => p.slug === 'site_config');
         if (sitePage) {
-          setDraftConfig(
-            typeof sitePage.draft_content_json === 'string'
-              ? JSON.parse(sitePage.draft_content_json)
-              : (sitePage.draft_content_json as unknown as Record<string, unknown>)
-          );
+          try {
+            setDraftConfig(
+              typeof sitePage.draft_content_json === 'string'
+                ? JSON.parse(sitePage.draft_content_json)
+                : (sitePage.draft_content_json as unknown as Record<string, unknown>)
+            );
+          } catch {
+            setDraftConfig({});
+          }
         }
       })
-      .catch(() => {});
+      .catch((err) => setLoadError(err))
+      .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
     loadAdmin();
   }, [loadAdmin]);
 
+  if (loading && !overview) return <LoadingSkeleton rows={5} />;
+  if (loadError && !overview) return <ErrorBanner error={loadError} onRetry={loadAdmin} />;
   if (!overview) return <LoadingSkeleton rows={5} />;
 
   const decideTeacher = async (id: string, status: 'approved' | 'rejected') => {
-    await apiFetch(`/api/admin/teachers/${id}/decision`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    });
-    notify(`Teacher ${status}`, 'success');
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/teachers/${id}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      });
+      notify(lang === 'ar' ? `تم تحديث طلب المعلم (${status})` : `Teacher ${status}`, 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const decideCourse = async (id: string, status: 'approved' | 'rejected') => {
-    await apiFetch(`/api/admin/courses/${id}/decision`, {
-      method: 'POST',
-      body: JSON.stringify({ status }),
-    });
-    notify(`Course ${status}`, 'success');
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/courses/${id}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ status }),
+      });
+      notify(lang === 'ar' ? `تم تحديث حالة الدورة (${status})` : `Course ${status}`, 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const addCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!newCatSlug.trim() || !newCatAr.trim() || !newCatEn.trim()) {
+      setCatError(
+        lang === 'ar'
+          ? 'يرجى إدخال المعرّف والاسم بالعربية والإنجليزية للتخصص.'
+          : 'Please enter the slug, Arabic name, and English name for the category.'
+      );
+      return;
+    }
+    setCatError('');
+    setBusy(true);
     try {
       await apiFetch('/api/admin/categories', {
         method: 'POST',
-        body: JSON.stringify({ slug: newCatSlug, nameAr: newCatAr, nameEn: newCatEn }),
+        body: JSON.stringify({ slug: newCatSlug.trim(), nameAr: newCatAr.trim(), nameEn: newCatEn.trim() }),
       });
       setNewCatSlug('');
       setNewCatAr('');
       setNewCatEn('');
-      notify('Category added', 'success');
+      notify(lang === 'ar' ? 'تمت إضافة التخصص بنجاح' : 'Category added', 'success');
       loadAdmin();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const addModTerm = async (e: React.FormEvent) => {
     e.preventDefault();
-    await apiFetch('/api/admin/moderation/dictionary', {
-      method: 'POST',
-      body: JSON.stringify({ term: newTerm, language: newTermLang, severity: 'medium' }),
-    });
-    setNewTerm('');
-    loadAdmin();
+    if (!newTerm.trim()) {
+      setTermError(lang === 'ar' ? 'يرجى كتابة المصطلح المحظور أولاً.' : 'Please enter a term to block.');
+      return;
+    }
+    setTermError('');
+    setBusy(true);
+    try {
+      await apiFetch('/api/admin/moderation/dictionary', {
+        method: 'POST',
+        body: JSON.stringify({ term: newTerm.trim(), language: newTermLang, severity: 'medium' }),
+      });
+      setNewTerm('');
+      notify(lang === 'ar' ? 'تمت إضافة المصطلح إلى القاموس' : 'Blocked term added', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const saveCmsDraft = async () => {
-    await apiFetch('/api/admin/cms/site_config/draft', {
-      method: 'PUT',
-      body: JSON.stringify({ content: draftConfig }),
-    });
-    notify(lang === 'ar' ? 'تم حفظ مسودة الموقع' : 'CMS draft saved', 'success');
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch('/api/admin/cms/site_config/draft', {
+        method: 'PUT',
+        body: JSON.stringify({ content: draftConfig }),
+      });
+      notify(lang === 'ar' ? 'تم حفظ مسودة الموقع' : 'CMS draft saved', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const publishCms = async () => {
-    await apiFetch('/api/admin/cms/site_config/publish', { method: 'POST' });
-    await refreshCms();
-    notify(lang === 'ar' ? 'تم نشر التعديلات على الموقع' : 'CMS changes published', 'success');
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch('/api/admin/cms/site_config/publish', { method: 'POST' });
+      await refreshCms();
+      notify(lang === 'ar' ? 'تم نشر التعديلات على الموقع' : 'CMS changes published', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const rollbackCms = async (revisionId: string) => {
-    await apiFetch(`/api/admin/cms/site_config/rollback/${revisionId}`, { method: 'POST' });
-    await refreshCms();
-    notify(lang === 'ar' ? 'تم استرجاع النسخة السابقة' : 'Rolled back to selected revision', 'success');
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/cms/site_config/rollback/${revisionId}`, { method: 'POST' });
+      await refreshCms();
+      notify(lang === 'ar' ? 'تم استرجاع النسخة السابقة' : 'Rolled back to selected revision', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const toggleTaPerm = async (
@@ -166,8 +240,53 @@ export function AdminDashboardPage() {
       manageLiveAttendance:
         field === 'manage_live_attendance' ? !Boolean(ta.manage_live_attendance) : Boolean(ta.manage_live_attendance),
     };
-    await apiFetch(`/api/admin/ta/${ta.id}/permissions`, { method: 'PUT', body: JSON.stringify(next) });
-    loadAdmin();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/ta/${ta.id}/permissions`, { method: 'PUT', body: JSON.stringify(next) });
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeModTerm = async (id: string) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/moderation/dictionary/${id}`, { method: 'DELETE' });
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const updateAdminReport = async (id: string, status: 'resolved' | 'dismissed') => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/reports/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      notify(lang === 'ar' ? 'تم تحديث البلاغ' : 'Report updated', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolveAdminTicket = async (id: string) => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/admin/tickets/${id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) });
+      notify(lang === 'ar' ? 'تم تحديث التذكرة' : 'Ticket updated', 'success');
+      loadAdmin();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -178,6 +297,8 @@ export function AdminDashboardPage() {
           {lang === 'ar' ? 'لوحة الإدارة (Admin)' : 'Admin Control Panel'}
         </h1>
       </div>
+
+      {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadAdmin} />}
 
       {/* Tab Bar */}
       <div className="flex flex-wrap gap-1 p-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 w-fit">
@@ -217,10 +338,10 @@ export function AdminDashboardPage() {
                     <p className="text-xs text-slate-500">{pt.email}</p>
                   </div>
                   <div className="flex gap-2">
-                    <button type="button" onClick={() => decideTeacher(pt.id, 'approved')} className="p-1.5 rounded-lg bg-emerald-600 text-white" aria-label={`Approve ${pt.full_name}`}>
+                    <button type="button" disabled={busy} onClick={() => decideTeacher(pt.id, 'approved')} className="p-1.5 rounded-lg bg-emerald-600 text-white disabled:opacity-60" aria-label={`Approve ${pt.full_name}`}>
                       <Check className="w-4 h-4" />
                     </button>
-                    <button type="button" onClick={() => decideTeacher(pt.id, 'rejected')} className="p-1.5 rounded-lg bg-red-600 text-white" aria-label={`Reject ${pt.full_name}`}>
+                    <button type="button" disabled={busy} onClick={() => decideTeacher(pt.id, 'rejected')} className="p-1.5 rounded-lg bg-red-600 text-white disabled:opacity-60" aria-label={`Reject ${pt.full_name}`}>
                       <X className="w-4 h-4" />
                     </button>
                   </div>
@@ -242,12 +363,12 @@ export function AdminDashboardPage() {
                   </div>
                   <div className="flex gap-2">
                     {c.status !== 'approved' && (
-                      <button type="button" onClick={() => decideCourse(c.id, 'approved')} className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold">
+                      <button type="button" disabled={busy} onClick={() => decideCourse(c.id, 'approved')} className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold disabled:opacity-60">
                         Approve
                       </button>
                     )}
                     {c.status !== 'rejected' && (
-                      <button type="button" onClick={() => decideCourse(c.id, 'rejected')} className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold">
+                      <button type="button" disabled={busy} onClick={() => decideCourse(c.id, 'rejected')} className="px-3 py-1 rounded-lg bg-red-600 text-white text-xs font-semibold disabled:opacity-60">
                         Reject
                       </button>
                     )}
@@ -257,14 +378,15 @@ export function AdminDashboardPage() {
             )}
           </div>
 
-          <form onSubmit={addCategory} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+          <form onSubmit={addCategory} noValidate className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
             <h2 className="font-bold text-sm">{lang === 'ar' ? 'إضافة تخصص جديد' : 'Add Category'}</h2>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input required placeholder="slug (e.g. robotics)" value={newCatSlug} onChange={(e) => setNewCatSlug(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
-              <input required placeholder="الاسم بالعربية" value={newCatAr} onChange={(e) => setNewCatAr(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
-              <input required placeholder="Name (English)" value={newCatEn} onChange={(e) => setNewCatEn(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
+              <input required placeholder="slug (e.g. robotics)" value={newCatSlug} onChange={(e) => { setNewCatSlug(e.target.value); setCatError(''); }} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
+              <input required placeholder="الاسم بالعربية" value={newCatAr} onChange={(e) => { setNewCatAr(e.target.value); setCatError(''); }} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
+              <input required placeholder="Name (English)" value={newCatEn} onChange={(e) => { setNewCatEn(e.target.value); setCatError(''); }} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
             </div>
-            <button type="submit" className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold">Add Category</button>
+            <FieldError message={catError} />
+            <button type="submit" disabled={busy} className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60">Add Category</button>
           </form>
         </div>
       )}
@@ -315,6 +437,7 @@ export function AdminDashboardPage() {
                       <label key={field} className="flex items-center gap-1.5">
                         <input
                           type="checkbox"
+                          disabled={busy}
                           checked={Boolean(ta[field])}
                           onChange={() => toggleTaPerm(ta, field)}
                         />
@@ -331,16 +454,19 @@ export function AdminDashboardPage() {
 
       {tab === 'moderation' && (
         <div className="space-y-6">
-          <form onSubmit={addModTerm} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 flex flex-wrap gap-3 items-end">
-            <div>
-              <label className="block text-xs font-semibold mb-1">{lang === 'ar' ? 'إضافة مصطلح محظور' : 'Add Blocked Term'}</label>
-              <input required value={newTerm} onChange={(e) => setNewTerm(e.target.value)} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
+          <form onSubmit={addModTerm} noValidate className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2">
+            <div className="flex flex-wrap gap-3 items-end">
+              <div>
+                <label className="block text-xs font-semibold mb-1">{lang === 'ar' ? 'إضافة مصطلح محظور' : 'Add Blocked Term'}</label>
+                <input required value={newTerm} onChange={(e) => { setNewTerm(e.target.value); setTermError(''); }} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs" />
+              </div>
+              <select value={newTermLang} onChange={(e) => setNewTermLang(e.target.value as 'ar' | 'en')} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs">
+                <option value="ar">Arabic</option>
+                <option value="en">English</option>
+              </select>
+              <button type="submit" disabled={busy} className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60">Add Term</button>
             </div>
-            <select value={newTermLang} onChange={(e) => setNewTermLang(e.target.value as 'ar' | 'en')} className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs">
-              <option value="ar">Arabic</option>
-              <option value="en">English</option>
-            </select>
-            <button type="submit" className="px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold">Add Term</button>
+            <FieldError message={termError} />
           </form>
 
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-2">
@@ -351,8 +477,9 @@ export function AdminDashboardPage() {
                   <span>{d.term} ({d.language})</span>
                   <button
                     type="button"
-                    onClick={() => apiFetch(`/api/admin/moderation/dictionary/${d.id}`, { method: 'DELETE' }).then(loadAdmin)}
-                    className="text-red-600"
+                    disabled={busy}
+                    onClick={() => void removeModTerm(d.id)}
+                    className="text-red-600 disabled:opacity-50"
                     aria-label={`Remove ${d.term}`}
                   >
                     <X className="w-3 h-3" />
@@ -371,8 +498,8 @@ export function AdminDashboardPage() {
                   <p className="text-slate-500">By {r.reporter_name} · Status: {r.status}</p>
                 </div>
                 <div className="flex gap-2">
-                  <button type="button" onClick={() => apiFetch(`/api/admin/reports/${r.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) }).then(loadAdmin)} className="px-2.5 py-1 rounded bg-emerald-600 text-white">Resolve</button>
-                  <button type="button" onClick={() => apiFetch(`/api/admin/reports/${r.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'dismissed' }) }).then(loadAdmin)} className="px-2.5 py-1 rounded bg-slate-200 dark:bg-slate-700">Dismiss</button>
+                  <button type="button" disabled={busy} onClick={() => void updateAdminReport(r.id, 'resolved')} className="px-2.5 py-1 rounded bg-emerald-600 text-white disabled:opacity-60">Resolve</button>
+                  <button type="button" disabled={busy} onClick={() => void updateAdminReport(r.id, 'dismissed')} className="px-2.5 py-1 rounded bg-slate-200 dark:bg-slate-700 disabled:opacity-60">Dismiss</button>
                 </div>
               </div>
             ))}
@@ -395,7 +522,7 @@ export function AdminDashboardPage() {
                 <p className="text-slate-500">{tk.name} ({tk.email})</p>
                 <p>{tk.message}</p>
                 <div className="flex gap-2 pt-1">
-                  <button type="button" onClick={() => apiFetch(`/api/admin/tickets/${tk.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'resolved' }) }).then(loadAdmin)} className="px-2.5 py-1 rounded bg-emerald-600 text-white">Mark Resolved</button>
+                  <button type="button" disabled={busy} onClick={() => void resolveAdminTicket(tk.id)} className="px-2.5 py-1 rounded bg-emerald-600 text-white disabled:opacity-60">Mark Resolved</button>
                 </div>
               </div>
             ))
@@ -412,8 +539,8 @@ export function AdminDashboardPage() {
                 <button type="button" onClick={() => setPreviewMode((v) => !v)} className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold">
                   {previewMode ? 'Edit Mode' : 'Preview Draft'}
                 </button>
-                <button type="button" onClick={saveCmsDraft} className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold">Save Draft</button>
-                <button type="button" onClick={publishCms} className="px-3 py-1.5 rounded-lg bg-[#1769FF] text-white text-xs font-semibold">Publish Live</button>
+                <button type="button" disabled={busy} onClick={saveCmsDraft} className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold disabled:opacity-60">Save Draft</button>
+                <button type="button" disabled={busy} onClick={publishCms} className="px-3 py-1.5 rounded-lg bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60">Publish Live</button>
               </div>
             </div>
 
@@ -453,7 +580,7 @@ export function AdminDashboardPage() {
               cmsRevisions.map((rev) => (
                 <div key={rev.id} className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-slate-800 text-xs">
                   <span>{rev.slug} · {rev.editor_name || 'Admin'} · {new Date(rev.created_at).toLocaleString()}</span>
-                  <button type="button" onClick={() => rollbackCms(rev.id)} className="inline-flex items-center gap-1 text-[#1769FF] font-semibold hover:underline">
+                  <button type="button" disabled={busy} onClick={() => rollbackCms(rev.id)} className="inline-flex items-center gap-1 text-[#1769FF] font-semibold hover:underline disabled:opacity-50">
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>Rollback</span>
                   </button>
@@ -536,15 +663,19 @@ export function SuperAdminDashboardPage() {
     totalCount: number;
   }>({ enabled: true, strictEvasion: true, activeCount: 0, totalCount: 0 });
 
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [auditFilter, setAuditFilter] = useState('');
   const [newTerm, setNewTerm] = useState('');
+  const [termInputError, setTermInputError] = useState('');
   const [newTermLang, setNewTermLang] = useState<'ar' | 'en' | 'other'>('ar');
   const [newTermSeverity, setNewTermSeverity] = useState<'low' | 'medium' | 'high'>('medium');
   const [testInput, setTestInput] = useState('');
   const [testResult, setTestResult] = useState<{ cleanedText: string; flagged: boolean; matchedCount: number } | null>(null);
   const [testingFilter, setTestingFilter] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   const loadAnalytics = useCallback(async () => {
+    setLoadError(null);
     try {
       const [ana, ov, mod] = await Promise.all([
         apiFetch<NonNullable<typeof analytics>>('/api/super-admin/analytics'),
@@ -554,8 +685,8 @@ export function SuperAdminDashboardPage() {
       setAnalytics(ana);
       setAdminOverview(ov);
       if (mod) setModSettings(mod);
-    } catch {
-      // ignore initial error
+    } catch (err) {
+      setLoadError(err);
     }
   }, []);
 
@@ -569,6 +700,7 @@ export function SuperAdminDashboardPage() {
   }, [loadAnalytics, addWsListener]);
 
   const toggleSetting = async (key: 'registration_enabled' | 'maintenance_mode', nextVal: boolean) => {
+    setBusy(true);
     try {
       await apiFetch(`/api/super-admin/settings/${key}`, {
         method: 'PUT',
@@ -584,11 +716,14 @@ export function SuperAdminDashboardPage() {
       notify(lang === 'ar' ? 'تم تحديث إعداد المنصة' : 'Platform setting updated', 'success');
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Update failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const updateTicket = async (id: string, status: 'in_progress' | 'resolved' | 'closed') => {
+    setBusy(true);
     try {
       await apiFetch(`/api/admin/tickets/${id}`, {
         method: 'PATCH',
@@ -597,11 +732,14 @@ export function SuperAdminDashboardPage() {
       notify(lang === 'ar' ? 'تم تحديث حالة التذكرة' : 'Ticket updated', 'success');
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const updateReport = async (id: string, status: 'resolved' | 'dismissed') => {
+    setBusy(true);
     try {
       await apiFetch(`/api/admin/reports/${id}`, {
         method: 'PATCH',
@@ -610,13 +748,20 @@ export function SuperAdminDashboardPage() {
       notify(lang === 'ar' ? 'تم تحديث البلاغ' : 'Report updated', 'success');
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const addBlockedTerm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTerm.trim()) return;
+    if (!newTerm.trim()) {
+      setTermInputError(lang === 'ar' ? 'يرجى كتابة الكلمة أو التعبير المراد حظره.' : 'Please enter a word or term to block.');
+      return;
+    }
+    setTermInputError('');
+    setBusy(true);
     try {
       await apiFetch('/api/admin/moderation/dictionary', {
         method: 'POST',
@@ -631,11 +776,14 @@ export function SuperAdminDashboardPage() {
       notify(lang === 'ar' ? 'تمت إضافة المصطلح إلى القاموس' : 'Blocked term added', 'success');
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const toggleBlockedTerm = async (id: string, currentlyActive: boolean) => {
+    setBusy(true);
     try {
       await apiFetch(`/api/admin/moderation/dictionary/${id}`, {
         method: 'PATCH',
@@ -643,20 +791,26 @@ export function SuperAdminDashboardPage() {
       });
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const removeBlockedTerm = async (id: string) => {
+    setBusy(true);
     try {
       await apiFetch(`/api/admin/moderation/dictionary/${id}`, { method: 'DELETE' });
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const updateModerationSettings = async (patch: { enabled?: boolean; strictEvasion?: boolean }) => {
+    setBusy(true);
     try {
       await apiFetch('/api/admin/moderation/settings', {
         method: 'PUT',
@@ -665,7 +819,9 @@ export function SuperAdminDashboardPage() {
       notify(lang === 'ar' ? 'تم تحديث إعدادات فلترة الألفاظ' : 'Profanity filter settings updated', 'success');
       loadAnalytics();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -680,7 +836,7 @@ export function SuperAdminDashboardPage() {
       );
       setTestResult(res);
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Test failed', 'error');
+      notify(err, 'error');
     } finally {
       setTestingFilter(false);
     }
@@ -763,10 +919,13 @@ export function SuperAdminDashboardPage() {
       {/* TAB 1: OVERVIEW */}
       {activeTab === 'overview' && (
         <>
-          {!analytics || !m ? (
+          {loadError && !analytics ? (
+            <ErrorBanner error={loadError} onRetry={loadAnalytics} />
+          ) : !analytics || !m ? (
             <LoadingSkeleton rows={5} />
           ) : (
             <div className="space-y-6">
+              {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadAnalytics} />}
               {/* Real Database KPI Cards */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 {[
@@ -972,8 +1131,9 @@ export function SuperAdminDashboardPage() {
               </div>
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => toggleSetting('registration_enabled', !Boolean(siteSettings.registration_enabled))}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-60 ${
                   Boolean(siteSettings.registration_enabled)
                     ? 'bg-emerald-600 text-white'
                     : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
@@ -992,8 +1152,9 @@ export function SuperAdminDashboardPage() {
               </div>
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => toggleSetting('maintenance_mode', !Boolean(siteSettings.maintenance_mode))}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors disabled:opacity-60 ${
                   Boolean(siteSettings.maintenance_mode)
                     ? 'bg-amber-600 text-white'
                     : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
@@ -1029,8 +1190,9 @@ export function SuperAdminDashboardPage() {
                         {tk.status !== 'resolved' && (
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() => updateTicket(tk.id, 'resolved')}
-                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
+                            className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold disabled:opacity-60"
                           >
                             {txt('تم الحل', 'Mark Resolved')}
                           </button>
@@ -1038,8 +1200,9 @@ export function SuperAdminDashboardPage() {
                         {tk.status === 'open' && (
                           <button
                             type="button"
+                            disabled={busy}
                             onClick={() => updateTicket(tk.id, 'in_progress')}
-                            className="px-2.5 py-1 rounded-lg bg-[#1769FF] text-white font-semibold"
+                            className="px-2.5 py-1 rounded-lg bg-[#1769FF] text-white font-semibold disabled:opacity-60"
                           >
                             {txt('قيد المعالجة', 'In Progress')}
                           </button>
@@ -1075,8 +1238,9 @@ export function SuperAdminDashboardPage() {
                   </div>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => updateModerationSettings({ enabled: !modSettings.enabled })}
-                    className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-60 ${
                       modSettings.enabled
                         ? 'bg-emerald-600 text-white'
                         : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
@@ -1097,8 +1261,9 @@ export function SuperAdminDashboardPage() {
                   </div>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => updateModerationSettings({ strictEvasion: !modSettings.strictEvasion })}
-                    className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-colors disabled:opacity-60 ${
                       modSettings.strictEvasion
                         ? 'bg-[#1769FF] text-white'
                         : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
@@ -1110,37 +1275,43 @@ export function SuperAdminDashboardPage() {
               </div>
 
               {/* Add Blocked Word Form */}
-              <form onSubmit={addBlockedTerm} className="flex flex-wrap gap-2">
-                <input
-                  required
-                  value={newTerm}
-                  onChange={(e) => setNewTerm(e.target.value)}
-                  placeholder={txt('أضف كلمة أو تعبيراً محظوراً...', 'Add blocked word or term...')}
-                  className="flex-1 min-w-[140px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
-                />
-                <select
-                  value={newTermLang}
-                  onChange={(e) => setNewTermLang(e.target.value as 'ar' | 'en' | 'other')}
-                  aria-label={txt('لغة المصطلح', 'Term language')}
-                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
-                >
-                  <option value="ar">AR</option>
-                  <option value="en">EN</option>
-                  <option value="other">{txt('أخرى', 'Other')}</option>
-                </select>
-                <select
-                  value={newTermSeverity}
-                  onChange={(e) => setNewTermSeverity(e.target.value as 'low' | 'medium' | 'high')}
-                  aria-label={txt('درجة الخطورة', 'Term severity')}
-                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
-                >
-                  <option value="low">{txt('منخفض', 'Low')}</option>
-                  <option value="medium">{txt('متوسط', 'Medium')}</option>
-                  <option value="high">{txt('مرتفع', 'High')}</option>
-                </select>
-                <button type="submit" className="px-3.5 py-1.5 rounded-xl bg-[#1769FF] text-white text-xs font-semibold">
-                  {txt('إضافة', 'Add')}
-                </button>
+              <form onSubmit={addBlockedTerm} noValidate className="space-y-1.5">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    required
+                    value={newTerm}
+                    onChange={(e) => {
+                      setNewTerm(e.target.value);
+                      setTermInputError('');
+                    }}
+                    placeholder={txt('أضف كلمة أو تعبيراً محظوراً...', 'Add blocked word or term...')}
+                    className="flex-1 min-w-[140px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
+                  />
+                  <select
+                    value={newTermLang}
+                    onChange={(e) => setNewTermLang(e.target.value as 'ar' | 'en' | 'other')}
+                    aria-label={txt('لغة المصطلح', 'Term language')}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
+                  >
+                    <option value="ar">AR</option>
+                    <option value="en">EN</option>
+                    <option value="other">{txt('أخرى', 'Other')}</option>
+                  </select>
+                  <select
+                    value={newTermSeverity}
+                    onChange={(e) => setNewTermSeverity(e.target.value as 'low' | 'medium' | 'high')}
+                    aria-label={txt('درجة الخطورة', 'Term severity')}
+                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-xs"
+                  >
+                    <option value="low">{txt('منخفض', 'Low')}</option>
+                    <option value="medium">{txt('متوسط', 'Medium')}</option>
+                    <option value="high">{txt('مرتفع', 'High')}</option>
+                  </select>
+                  <button type="submit" disabled={busy} className="px-3.5 py-1.5 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60">
+                    {txt('إضافة', 'Add')}
+                  </button>
+                </div>
+                <FieldError message={termInputError} />
               </form>
 
               {/* Dictionary Words List */}
@@ -1158,16 +1329,18 @@ export function SuperAdminDashboardPage() {
                     >
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => toggleBlockedTerm(d.id, isActive)}
                         title={isActive ? txt('تعطيل', 'Disable') : txt('تفعيل', 'Enable')}
-                        className="hover:underline"
+                        className="hover:underline disabled:opacity-50"
                       >
                         {d.term} ({d.language} · {d.severity})
                       </button>
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={() => removeBlockedTerm(d.id)}
-                        className="text-red-500 hover:text-red-700"
+                        className="text-red-500 hover:text-red-700 disabled:opacity-50"
                         aria-label={`Remove ${d.term}`}
                       >
                         <X className="w-3 h-3" />
@@ -1224,10 +1397,10 @@ export function SuperAdminDashboardPage() {
                         <p className="text-[11px] text-slate-500">{r.reporter_name} · {r.status}</p>
                       </div>
                       <div className="flex gap-1.5">
-                        <button type="button" onClick={() => updateReport(r.id, 'resolved')} className="px-2 py-1 rounded bg-emerald-600 text-white text-[11px]">
+                        <button type="button" disabled={busy} onClick={() => updateReport(r.id, 'resolved')} className="px-2 py-1 rounded bg-emerald-600 text-white text-[11px] disabled:opacity-60">
                           Resolve
                         </button>
-                        <button type="button" onClick={() => updateReport(r.id, 'dismissed')} className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[11px]">
+                        <button type="button" disabled={busy} onClick={() => updateReport(r.id, 'dismissed')} className="px-2 py-1 rounded bg-slate-200 dark:bg-slate-700 text-[11px] disabled:opacity-60">
                           Dismiss
                         </button>
                       </div>

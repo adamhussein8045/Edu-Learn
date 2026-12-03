@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Ban, Check, Flag, RefreshCw, UserPlus, X } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { apiFetch, getFriendlyClientError } from '../../lib/api';
+import { EmptyState, ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 import { WhatsAppMessagesView } from '../../components/messaging/WhatsAppMessagesView';
 
 // ==========================================
@@ -12,6 +12,9 @@ export function FriendsPage() {
   const { lang, t, notify } = useApp();
   const [myCode, setMyCode] = useState('');
   const [targetCode, setTargetCode] = useState('');
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
   const [data, setData] = useState<{
     friends: Array<{ id: string; full_name: string; role: string; is_online: number }>;
     incoming: Array<{ id: string; sender_id: string; full_name: string; created_at: string }>;
@@ -20,6 +23,7 @@ export function FriendsPage() {
   } | null>(null);
 
   const loadAll = () => {
+    setLoadError(null);
     Promise.all([
       apiFetch<{ code: string }>('/api/friends/code'),
       apiFetch<NonNullable<typeof data>>('/api/friends/list'),
@@ -28,7 +32,9 @@ export function FriendsPage() {
         setMyCode(codeRes.code);
         setData(listRes);
       })
-      .catch(() => {});
+      .catch((err) => {
+        setLoadError(err);
+      });
   };
 
   useEffect(() => {
@@ -36,31 +42,50 @@ export function FriendsPage() {
   }, []);
 
   const handleRegenerate = async () => {
+    setBusy(true);
     try {
       const res = await apiFetch<{ code: string }>('/api/friends/code/regenerate', { method: 'POST' });
       setMyCode(res.code);
       notify(lang === 'ar' ? 'تم تجديد كود الصداقة وإلغاء الكود السابق' : 'Friendship code regenerated; old code invalidated', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to regenerate', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSendRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleaned = targetCode.trim().toUpperCase();
+    if (!/^[A-Z]{3}[0-9]{4}$/.test(cleaned)) {
+      const msg =
+        lang === 'ar'
+          ? 'أدخل رمز الصداقة المكوّن من 3 أحرف إنجليزية كبيرة و4 أرقام (مثل ABC1234).'
+          : 'Enter a valid friendship code: 3 uppercase English letters followed by 4 digits (e.g. ABC1234).';
+      setCodeError(msg);
+      return;
+    }
+    setCodeError(null);
+    setBusy(true);
     try {
       await apiFetch('/api/friends/request', {
         method: 'POST',
-        body: JSON.stringify({ code: targetCode.trim().toUpperCase() }),
+        body: JSON.stringify({ code: cleaned }),
       });
       setTargetCode('');
       notify(lang === 'ar' ? 'تم إرسال طلب الصداقة' : 'Friend request sent', 'success');
       loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Request failed', 'error');
+      const friendly = getFriendlyClientError(err, lang);
+      setCodeError(friendly.fieldErrors.code || friendly.message);
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleRespond = async (requestId: string, action: 'accept' | 'reject' | 'cancel') => {
+    setBusy(true);
     try {
       await apiFetch('/api/friends/respond', {
         method: 'POST',
@@ -68,34 +93,67 @@ export function FriendsPage() {
       });
       loadAll();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Action failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleBlock = async (userId: string) => {
-    await apiFetch('/api/friends/block', { method: 'POST', body: JSON.stringify({ targetUserId: userId }) });
-    notify(lang === 'ar' ? 'تم حظر المستخدم' : 'User blocked', 'info');
-    loadAll();
+    setBusy(true);
+    try {
+      await apiFetch('/api/friends/block', { method: 'POST', body: JSON.stringify({ targetUserId: userId }) });
+      notify(lang === 'ar' ? 'تم حظر المستخدم' : 'User blocked', 'info');
+      loadAll();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleUnblock = async (userId: string) => {
-    await apiFetch(`/api/friends/block/${userId}`, { method: 'DELETE' });
-    loadAll();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/friends/block/${userId}`, { method: 'DELETE' });
+      notify(lang === 'ar' ? 'تم إلغاء الحظر' : 'User unblocked', 'info');
+      loadAll();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleRemoveFriend = async (userId: string) => {
-    await apiFetch(`/api/friends/${userId}`, { method: 'DELETE' });
-    loadAll();
+    setBusy(true);
+    try {
+      await apiFetch(`/api/friends/${userId}`, { method: 'DELETE' });
+      notify(lang === 'ar' ? 'تمت إزالة الصديق' : 'Friend removed', 'info');
+      loadAll();
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleReportUser = async (userId: string) => {
-    await apiFetch('/api/reports', {
-      method: 'POST',
-      body: JSON.stringify({ targetType: 'user', targetId: userId, reason: 'Reported from friends directory' }),
-    });
-    notify(lang === 'ar' ? 'تم إرسال البلاغ للمراجعة' : 'Report submitted for moderation review', 'success');
+    setBusy(true);
+    try {
+      await apiFetch('/api/reports', {
+        method: 'POST',
+        body: JSON.stringify({ targetType: 'user', targetId: userId, reason: 'Reported from friends directory' }),
+      });
+      notify(lang === 'ar' ? 'تم إرسال البلاغ للمراجعة' : 'Report submitted for moderation review', 'success');
+    } catch (err) {
+      notify(err, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
 
+  if (!data && loadError) return <ErrorBanner error={loadError} onRetry={loadAll} />;
   if (!data) return <LoadingSkeleton rows={4} />;
 
   return (
@@ -112,8 +170,9 @@ export function FriendsPage() {
             <span className="text-2xl font-bold font-mono-tabular tracking-widest text-[#1769FF]">{myCode}</span>
             <button
               type="button"
+              disabled={busy}
               onClick={handleRegenerate}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-xs font-semibold hover:bg-white dark:hover:bg-slate-700"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 text-xs font-semibold hover:bg-white dark:hover:bg-slate-700 disabled:opacity-60"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>{lang === 'ar' ? 'توليد جديد' : 'Regenerate'}</span>
@@ -128,6 +187,7 @@ export function FriendsPage() {
 
         {/* Add Friend by Code */}
         <form
+          noValidate
           onSubmit={handleSendRequest}
           className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3"
         >
@@ -136,21 +196,24 @@ export function FriendsPage() {
           </h2>
           <div className="flex gap-2">
             <input
-              required
-              pattern="[A-Za-z]{3}[0-9]{4}"
               placeholder="ABC1234"
               value={targetCode}
-              onChange={(e) => setTargetCode(e.target.value.toUpperCase())}
+              onChange={(e) => {
+                setTargetCode(e.target.value.toUpperCase());
+                setCodeError(null);
+              }}
               className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm font-mono-tabular uppercase"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold"
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60"
             >
               <UserPlus className="w-4 h-4" />
               <span>{lang === 'ar' ? 'إرسال' : 'Add'}</span>
             </button>
           </div>
+          <FieldError message={codeError} />
         </form>
       </div>
 
@@ -170,17 +233,19 @@ export function FriendsPage() {
                   <div className="flex gap-2">
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => handleRespond(req.id, 'accept')}
                       aria-label={`Accept ${req.full_name}`}
-                      className="p-1.5 rounded-lg bg-emerald-600 text-white"
+                      className="p-1.5 rounded-lg bg-emerald-600 text-white disabled:opacity-60"
                     >
                       <Check className="w-4 h-4" />
                     </button>
                     <button
                       type="button"
+                      disabled={busy}
                       onClick={() => handleRespond(req.id, 'reject')}
                       aria-label={`Reject ${req.full_name}`}
-                      className="p-1.5 rounded-lg bg-slate-200 dark:bg-slate-700"
+                      className="p-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 disabled:opacity-60"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -202,8 +267,9 @@ export function FriendsPage() {
                   <span className="text-sm font-medium">{req.full_name}</span>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => handleRespond(req.id, 'cancel')}
-                    className="text-xs text-red-600 hover:underline"
+                    className="text-xs text-red-600 hover:underline disabled:opacity-50"
                   >
                     {t.common.cancel}
                   </button>
@@ -238,24 +304,27 @@ export function FriendsPage() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => handleRemoveFriend(fr.id)}
-                    className="text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700"
+                    className="text-xs px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-50"
                   >
                     {lang === 'ar' ? 'إزالة' : 'Remove'}
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => handleBlock(fr.id)}
                     aria-label={`Block ${fr.full_name}`}
-                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
+                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
                   >
                     <Ban className="w-4 h-4" />
                   </button>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => handleReportUser(fr.id)}
                     aria-label={`Report ${fr.full_name}`}
-                    className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                    className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-50"
                   >
                     <Flag className="w-4 h-4" />
                   </button>
@@ -273,7 +342,7 @@ export function FriendsPage() {
             {data.blocked.map((b) => (
               <div key={b.id} className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-3 text-xs">
                 <span>{b.full_name}</span>
-                <button type="button" onClick={() => handleUnblock(b.id)} className="text-[#1769FF] font-semibold hover:underline">
+                <button type="button" disabled={busy} onClick={() => handleUnblock(b.id)} className="text-[#1769FF] font-semibold hover:underline disabled:opacity-50">
                   {lang === 'ar' ? 'إلغاء الحظر' : 'Unblock'}
                 </button>
               </div>

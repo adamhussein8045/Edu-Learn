@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { apiFetch, getFriendlyClientError } from '../../lib/api';
+import { EmptyState, ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminEditShortcut } from '../../components/common/ConfirmDialog';
 
 interface TeacherRow {
@@ -12,17 +12,26 @@ interface TeacherRow {
   approved_courses_count: number;
 }
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export function TeachersPage() {
   const { lang, t } = useApp();
   const [teachers, setTeachers] = useState<TeacherRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
-  useEffect(() => {
+  const loadTeachers = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     apiFetch<{ teachers: TeacherRow[] }>('/api/teachers')
       .then((res) => setTeachers(res.teachers))
-      .catch(() => {})
+      .catch((err) => setLoadError(err))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    loadTeachers();
+  }, [loadTeachers]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 space-y-8">
@@ -36,6 +45,8 @@ export function TeachersPage() {
 
       {loading ? (
         <LoadingSkeleton rows={3} />
+      ) : loadError ? (
+        <ErrorBanner error={loadError} onRetry={loadTeachers} />
       ) : teachers.length === 0 ? (
         <EmptyState
           title={t.common.empty}
@@ -113,14 +124,45 @@ export function ContactPage() {
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [ticketId, setTicketId] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<unknown>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError(null);
+    const nextErrors: Record<string, string> = {};
+    if (name.trim().length < 2) {
+      nextErrors.name =
+        lang === 'ar' ? 'يرجى إدخال اسمك الكامل (حرفان على الأقل).' : 'Please enter your full name (at least 2 characters).';
+    }
+    if (!EMAIL_RE.test(email.trim())) {
+      nextErrors.email =
+        lang === 'ar' ? 'يرجى إدخال عنوان بريد إلكتروني صحيح.' : 'Please enter a valid email address.';
+    }
+    if (subject.trim().length < 3) {
+      nextErrors.subject =
+        lang === 'ar' ? 'يرجى كتابة موضوع التذكرة (3 أحرف على الأقل).' : 'Please enter a subject (at least 3 characters).';
+    }
+    if (message.trim().length < 10) {
+      nextErrors.message =
+        lang === 'ar' ? 'يرجى توضيح رسالتك (10 أحرف على الأقل).' : 'Please write a message (at least 10 characters).';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setFieldErrors(nextErrors);
+      return;
+    }
+
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const res = await apiFetch<{ ticketId: string }>('/api/contact', {
         method: 'POST',
-        body: JSON.stringify({ name, email, subject, message }),
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim(),
+          subject: subject.trim(),
+          message: message.trim(),
+        }),
       });
       setTicketId(res.ticketId);
       setName('');
@@ -129,7 +171,12 @@ export function ContactPage() {
       setMessage('');
       notify(lang === 'ar' ? 'تم إرسال رسالتك إلى فريق الإدارة' : 'Support ticket submitted successfully', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to send message', 'error');
+      const resolved = getFriendlyClientError(err, lang);
+      setSubmitError(err);
+      if (Object.keys(resolved.fieldErrors).length > 0) {
+        setFieldErrors(resolved.fieldErrors);
+      }
+      notify(err, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -152,7 +199,10 @@ export function ContactPage() {
         </div>
       )}
 
+      <ErrorBanner error={submitError} />
+
       <form
+        noValidate
         onSubmit={handleSubmit}
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
       >
@@ -162,11 +212,14 @@ export function ContactPage() {
           </label>
           <input
             id="contact-name"
-            required
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value);
+              if (fieldErrors.name) setFieldErrors((p) => ({ ...p, name: '' }));
+            }}
             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
+          <FieldError message={fieldErrors.name} />
         </div>
         <div>
           <label htmlFor="contact-email" className="block text-sm font-medium mb-1">
@@ -175,11 +228,14 @@ export function ContactPage() {
           <input
             id="contact-email"
             type="email"
-            required
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(e) => {
+              setEmail(e.target.value);
+              if (fieldErrors.email) setFieldErrors((p) => ({ ...p, email: '' }));
+            }}
             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
+          <FieldError message={fieldErrors.email} />
         </div>
         <div>
           <label htmlFor="contact-subject" className="block text-sm font-medium mb-1">
@@ -187,11 +243,14 @@ export function ContactPage() {
           </label>
           <input
             id="contact-subject"
-            required
             value={subject}
-            onChange={(e) => setSubject(e.target.value)}
+            onChange={(e) => {
+              setSubject(e.target.value);
+              if (fieldErrors.subject) setFieldErrors((p) => ({ ...p, subject: '' }));
+            }}
             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
+          <FieldError message={fieldErrors.subject} />
         </div>
         <div>
           <label htmlFor="contact-message" className="block text-sm font-medium mb-1">
@@ -200,12 +259,14 @@ export function ContactPage() {
           <textarea
             id="contact-message"
             rows={4}
-            required
-            minLength={10}
             value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            onChange={(e) => {
+              setMessage(e.target.value);
+              if (fieldErrors.message) setFieldErrors((p) => ({ ...p, message: '' }));
+            }}
             className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
+          <FieldError message={fieldErrors.message} />
         </div>
         <button
           type="submit"

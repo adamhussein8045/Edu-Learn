@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import multer from 'multer';
 import { z } from 'zod';
 import { db } from '../db';
@@ -19,8 +21,23 @@ import {
   recordAuditLog,
   type AuthedRequest,
 } from '../auth';
+import {
+  classifySupabaseGetUserError,
+  isMissingColumnPostgrestError,
+  isMissingTablePostgrestError,
+  normalizeRole,
+} from '../../shared/authHelpers';
 import { generateFriendshipCode, hashFriendshipCode } from '../../shared/friendshipCode';
 import { getDefaultPrivacySettings, resolvePublicProfileView } from '../../shared/privacy';
+import { UPLOAD_POLICIES } from '../../shared/errorCatalog';
+import {
+  handleRouteError,
+  sendSmartError,
+  sendZodValidationError,
+  UnsupportedUploadTypeError,
+  wrapMulterUpload,
+} from '../errorHandler';
+import { asyncHandler } from '../asyncHandler';
 import { sanitizeUserContent } from '../moderation';
 import { broadcastServerEvent } from '../ws';
 import type { AccountTypeLabel, PrivacySettings, UserProfile, UserRole } from '../../shared/types';
@@ -29,12 +46,12 @@ export const authRouter = Router();
 
 const avatarUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 2 * 1024 * 1024 },
+  limits: { fileSize: UPLOAD_POLICIES.AVATAR.maxBytes },
   fileFilter: (_req, file, cb) => {
-    if (['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype)) {
+    if (UPLOAD_POLICIES.AVATAR.acceptedMimeTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Only PNG, JPEG, and WEBP images are allowed'));
+      cb(new UnsupportedUploadTypeError(UPLOAD_POLICIES.AVATAR));
     }
   },
 });
@@ -62,22 +79,62 @@ async function createUniqueFriendshipCodeSupabase(userId: string, now: string): 
   for (let i = 0; i < 10; i++) {
     const code = generateFriendshipCode();
     const hash = hashFriendshipCode(code);
-    const { data: exists } = await admin
+    const { data: exists, error: selErr } = await admin
       .from('friendship_codes')
       .select('user_id')
       .eq('code_hash', hash)
       .maybeSingle();
+    if (selErr) throw selErr;
     if (!exists) {
-      await admin.from('friendship_codes').insert({
+      const { error: insErr } = await admin.from('friendship_codes').insert({
         user_id: userId,
         code_encrypted_or_owner_only: code,
         code_hash: hash,
         rotated_at: now,
       });
-      return code;
+      if (!insErr) return code;
+      if (String((insErr as { code?: string }).code || '') !== '23505') {
+        throw insErr;
+      }
     }
   }
   throw new Error('Could not allocate unique friendship code');
+}
+
+async function checkSupabaseBootstrapState(
+  admin: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+): Promise<{ schemaReady: boolean; superAdminCount: number }> {
+  // Probe with GET (limit 1) rather than HEAD so PostgREST returns full PGRST205/42P01 JSON errors
+  const { error: probeErr } = await admin.from('profiles').select('id').limit(1);
+  if (probeErr) {
+    if (isMissingTablePostgrestError(probeErr)) {
+      return { schemaReady: false, superAdminCount: 0 };
+    }
+    throw probeErr;
+  }
+
+  let { count, error } = await admin
+    .from('profiles')
+    .select('id', { count: 'exact', head: true })
+    .eq('role', 'super_admin')
+    .is('deleted_at', null);
+
+  if (error && isMissingColumnPostgrestError(error)) {
+    const fallback = await admin
+      .from('profiles')
+      .select('id', { count: 'exact', head: true })
+      .eq('role', 'super_admin');
+    count = fallback.count;
+    error = fallback.error;
+  }
+
+  if (error) {
+    if (isMissingTablePostgrestError(error)) {
+      return { schemaReady: false, superAdminCount: 0 };
+    }
+    throw error;
+  }
+  return { schemaReady: true, superAdminCount: count || 0 };
 }
 
 // First-run Super Admin status (never exposes credentials)
@@ -85,13 +142,10 @@ authRouter.get('/bootstrap/status', async (_req, res) => {
   try {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { count } = await admin
-        .from('profiles')
-        .select('id', { count: 'exact', head: true })
-        .eq('role', 'super_admin')
-        .is('deleted_at', null);
+      const state = await checkSupabaseBootstrapState(admin);
       res.json({
-        hasSuperAdmin: (count || 0) > 0,
+        hasSuperAdmin: state.superAdminCount > 0,
+        schemaReady: state.schemaReady,
         passcodeConfigured: Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim()),
         supabaseConnected: true,
       });
@@ -102,19 +156,35 @@ authRouter.get('/bootstrap/status', async (_req, res) => {
       .get() as { c: number };
     res.json({
       hasSuperAdmin: row.c > 0,
+      schemaReady: true,
       passcodeConfigured: Boolean(process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim()),
       supabaseConnected: false,
     });
   } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Status check failed' });
+    handleRouteError(res, 'bootstrap:status', err, 'DB_READ_FAILED');
+  }
+});
+
+// Public idempotent schema setup SQL (zero secrets) for first-time Supabase initialization
+authRouter.get('/bootstrap/setup-sql', (_req, res) => {
+  try {
+    const sqlPath = path.resolve(process.cwd(), 'supabase', 'setup_all.sql');
+    if (!fs.existsSync(sqlPath)) {
+      sendSmartError(res, 404, 'NOT_FOUND');
+      return;
+    }
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    res.json({ sql });
+  } catch (err) {
+    handleRouteError(res, 'bootstrap:setupSql', err, 'DB_READ_FAILED');
   }
 });
 
 // First-run Super Admin claim (locks once claimed, verifies ADMIN_BOOTSTRAP_PASSCODE if set)
-authRouter.post('/bootstrap/super-admin', async (req, res) => {
+authRouter.post('/bootstrap/super-admin', asyncHandler(async (req, res) => {
   const ip = req.ip || 'local';
   if (!checkRateLimit(`bootstrap:${ip}`, 10, 60_000)) {
-    res.status(429).json({ error: 'Too many requests' });
+    sendSmartError(res, 429, 'RATE_LIMITED');
     return;
   }
 
@@ -126,13 +196,13 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid input', details: parsed.error.flatten() });
+    sendZodValidationError(res, parsed.error);
     return;
   }
 
   const envPasscode = process.env.ADMIN_BOOTSTRAP_PASSCODE?.trim();
   if (envPasscode && parsed.data.passcode !== envPasscode) {
-    res.status(403).json({ error: 'Invalid bootstrap passcode' });
+    sendSmartError(res, 403, 'INVALID_BOOTSTRAP_PASSCODE');
     return;
   }
 
@@ -144,15 +214,19 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
   const admin = getSupabaseAdmin();
   const anon = getSupabaseAnon();
   if (admin && anon) {
-    const { count } = await admin
-      .from('profiles')
-      .select('id', { count: 'exact', head: true })
-      .eq('role', 'super_admin')
-      .is('deleted_at', null);
-    if ((count || 0) > 0) {
-      res.status(409).json({ error: 'Super Admin already exists. Bootstrap is locked.' });
+    const bootstrapState = await checkSupabaseBootstrapState(admin);
+    if (!bootstrapState.schemaReady) {
+      sendSmartError(res, 503, 'DB_SCHEMA_NOT_READY');
       return;
     }
+    if (bootstrapState.superAdminCount > 0) {
+      sendSmartError(res, 409, 'BOOTSTRAP_LOCKED');
+      return;
+    }
+
+    let userId: string | null = null;
+    let createdNewAuthUser = false;
+    let initialSession: { access_token: string; refresh_token: string; expires_at?: number } | null = null;
 
     const { data: created, error: createErr } = await admin.auth.admin.createUser({
       email: emailLower,
@@ -160,14 +234,57 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
       email_confirm: true,
       user_metadata: { full_name: fullNameTrimmed },
     });
-    if (createErr || !created.user) {
-      res.status(409).json({ error: createErr?.message || 'Could not create Super Admin auth user' });
-      return;
+
+    if (!createErr && created.user) {
+      userId = created.user.id;
+      createdNewAuthUser = true;
+    } else {
+      const errMsg = String(createErr?.message || '').toLowerCase();
+      const isAlreadyRegistered =
+        errMsg.includes('already been registered') || errMsg.includes('user already registered');
+
+      if (!isAlreadyRegistered) {
+        handleRouteError(res, 'bootstrap:createUser', createErr || new Error('Create user failed'), 'DB_WRITE_FAILED');
+        return;
+      }
+
+      // If zero Super Admins exist and the auth user already exists without a conflicting profile,
+      // verify exact credential ownership via signInWithPassword before completing initial setup.
+      const { data: verifiedAuth, error: verifyErr } = await anon.auth.signInWithPassword({
+        email: emailLower,
+        password: parsed.data.password,
+      });
+
+      if (verifyErr || !verifiedAuth.user || !verifiedAuth.session) {
+        sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS', {
+          overrideAr: 'هذا البريد مسجّل مسبقاً في نظام المصادقة. استخدم كلمة المرور الصحيحة لهذا الحساب أو سجّل ببريد آخر.',
+          overrideEn: 'This email is already registered in Auth. Enter its matching password to complete setup, or use another email.',
+        });
+        return;
+      }
+
+      const { data: existingProfile, error: existingProfileErr } = await admin
+        .from('profiles')
+        .select('id, role')
+        .eq('id', verifiedAuth.user.id)
+        .maybeSingle();
+
+      if (existingProfileErr) {
+        handleRouteError(res, 'bootstrap:checkExistingProfile', existingProfileErr, 'DB_READ_FAILED');
+        return;
+      }
+
+      if (existingProfile) {
+        sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
+        return;
+      }
+
+      userId = verifiedAuth.user.id;
+      initialSession = verifiedAuth.session;
     }
 
-    const userId = created.user.id;
     const priv = getDefaultPrivacySettings(userId, 'other_professional');
-    await admin.from('profiles').insert({
+    const { error: profInsertErr } = await admin.from('profiles').insert({
       id: userId,
       email: emailLower,
       full_name: fullNameTrimmed,
@@ -184,8 +301,25 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
       created_at: now,
       updated_at: now,
     });
-    await admin.from('user_roles').insert({ user_id: userId, role: 'super_admin', assigned_by: userId });
-    await admin.from('privacy_settings').insert({
+    if (profInsertErr) {
+      if (createdNewAuthUser) {
+        await admin.auth.admin.deleteUser(userId).catch(() => {});
+      }
+      handleRouteError(res, 'bootstrap:insertProfile', profInsertErr, 'DB_WRITE_FAILED');
+      return;
+    }
+    const { error: roleErr } = await admin.from('user_roles').upsert(
+      { user_id: userId, role: 'super_admin', assigned_by: userId },
+      { onConflict: 'user_id,role' }
+    );
+    if (roleErr) {
+      if (createdNewAuthUser) {
+        await admin.auth.admin.deleteUser(userId).catch(() => {});
+      }
+      handleRouteError(res, 'bootstrap:insertUserRole', roleErr, 'DB_WRITE_FAILED');
+      return;
+    }
+    const { error: privErr } = await admin.from('privacy_settings').upsert({
       user_id: userId,
       profile_photo_visibility: priv.profilePhotoVisibility,
       biography_visibility: priv.biographyVisibility,
@@ -197,17 +331,39 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
       friend_request_policy: priv.friendRequestPolicy,
       updated_at: now,
     });
-    await createUniqueFriendshipCodeSupabase(userId, now);
+    if (privErr) {
+      if (createdNewAuthUser) {
+        await admin.auth.admin.deleteUser(userId).catch(() => {});
+      }
+      handleRouteError(res, 'bootstrap:insertPrivacy', privErr, 'DB_WRITE_FAILED');
+      return;
+    }
+    try {
+      await createUniqueFriendshipCodeSupabase(userId, now);
+    } catch (codeErr) {
+      if (createdNewAuthUser) {
+        await admin.auth.admin.deleteUser(userId).catch(() => {});
+      }
+      handleRouteError(res, 'bootstrap:insertFriendshipCode', codeErr, 'DB_WRITE_FAILED');
+      return;
+    }
 
-    const { data: signedIn } = await anon.auth.signInWithPassword({
-      email: emailLower,
-      password: parsed.data.password,
-    });
+    if (!initialSession) {
+      const signInClient = getSupabaseAnon();
+      const { data: signedIn } = signInClient
+        ? await signInClient.auth.signInWithPassword({
+            email: emailLower,
+            password: parsed.data.password,
+          })
+        : { data: { session: null } };
+      initialSession = signedIn.session;
+    }
 
     recordAuditLog(userId, 'bootstrap_super_admin', 'user', userId, { email: emailLower });
     res.status(201).json({
-      token: signedIn.session?.access_token || null,
-      refreshToken: signedIn.session?.refresh_token || null,
+      token: initialSession?.access_token || null,
+      refreshToken: initialSession?.refresh_token || null,
+      expiresAt: initialSession?.expires_at || null,
       user: {
         id: userId,
         email: emailLower,
@@ -228,12 +384,12 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
   // Local SQLite fallback mode
   const existingSuper = db.prepare("SELECT id FROM users WHERE role = 'super_admin' AND deleted_at IS NULL").get();
   if (existingSuper) {
-    res.status(409).json({ error: 'Super Admin already exists. Bootstrap is locked.' });
+    sendSmartError(res, 409, 'BOOTSTRAP_LOCKED');
     return;
   }
 
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(emailLower)) {
-    res.status(409).json({ error: 'Email already registered' });
+    sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
     return;
   }
 
@@ -292,13 +448,13 @@ authRouter.post('/bootstrap/super-admin', async (req, res) => {
       createdAt: now,
     },
   });
-});
+}));
 
 // Public registration — NEVER allows admin or super_admin!
-authRouter.post('/auth/register', async (req, res) => {
+authRouter.post('/auth/register', asyncHandler(async (req, res) => {
   const ip = req.ip || 'local';
   if (!checkRateLimit(`register:${ip}`, 15, 60_000)) {
-    res.status(429).json({ error: 'Too many registration attempts. Please try again shortly.' });
+    sendSmartError(res, 429, 'RATE_LIMITED');
     return;
   }
 
@@ -312,7 +468,7 @@ authRouter.post('/auth/register', async (req, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid registration details', details: parsed.error.flatten() });
+    sendZodValidationError(res, parsed.error);
     return;
   }
 
@@ -326,23 +482,31 @@ authRouter.post('/auth/register', async (req, res) => {
   const admin = getSupabaseAdmin();
   const anon = getSupabaseAnon();
   if (admin && anon) {
-    const { data: settingsRow } = await admin
+    const { data: settingsRow, error: settingsErr } = await admin
       .from('site_settings')
       .select('registration_enabled')
       .eq('id', 'default')
       .maybeSingle();
+    if (settingsErr && isMissingTablePostgrestError(settingsErr)) {
+      handleRouteError(res, 'auth:register:checkSchema', settingsErr, 'DB_SCHEMA_NOT_READY');
+      return;
+    }
     if (settingsRow && settingsRow.registration_enabled === false) {
-      res.status(403).json({ error: 'New registrations are currently disabled by the administrator.' });
+      sendSmartError(res, 403, 'REGISTRATION_DISABLED');
       return;
     }
 
-    const { data: existingProfile } = await admin
+    const { data: existingProfile, error: existingProfileErr } = await admin
       .from('profiles')
       .select('id')
       .eq('email', emailLower)
       .maybeSingle();
+    if (existingProfileErr) {
+      handleRouteError(res, 'auth:register:checkProfile', existingProfileErr, 'DB_READ_FAILED');
+      return;
+    }
     if (existingProfile) {
-      res.status(409).json({ error: 'An account with this email already exists' });
+      sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
       return;
     }
 
@@ -360,14 +524,13 @@ authRouter.post('/auth/register', async (req, res) => {
     });
 
     if (signUpErr) {
-      const status = signUpErr.message.toLowerCase().includes('already') ? 409 : 400;
-      res.status(status).json({ error: signUpErr.message });
+      handleRouteError(res, 'auth:register:supabaseSignUp', signUpErr, 'DB_WRITE_FAILED');
       return;
     }
 
     const authUser = signUpData.user;
     if (!authUser) {
-      res.status(400).json({ error: 'Registration did not return a Supabase user.' });
+      sendSmartError(res, 400, 'DB_WRITE_FAILED');
       return;
     }
 
@@ -392,12 +555,19 @@ authRouter.post('/auth/register', async (req, res) => {
     });
     if (profileErr) {
       await admin.auth.admin.deleteUser(userId).catch(() => {});
-      res.status(500).json({ error: `Failed to create user profile: ${profileErr.message}` });
+      handleRouteError(res, 'auth:register:createProfile', profileErr, 'DB_WRITE_FAILED');
       return;
     }
 
-    await admin.from('user_roles').insert({ user_id: userId, role: parsed.data.role });
-    await admin.from('privacy_settings').insert({
+    const { error: regRoleErr } = await admin
+      .from('user_roles')
+      .upsert({ user_id: userId, role: parsed.data.role }, { onConflict: 'user_id,role' });
+    if (regRoleErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      handleRouteError(res, 'auth:register:createRole', regRoleErr, 'DB_WRITE_FAILED');
+      return;
+    }
+    const { error: regPrivErr } = await admin.from('privacy_settings').upsert({
       user_id: userId,
       profile_photo_visibility: priv.profilePhotoVisibility,
       biography_visibility: priv.biographyVisibility,
@@ -409,17 +579,33 @@ authRouter.post('/auth/register', async (req, res) => {
       friend_request_policy: priv.friendRequestPolicy,
       updated_at: now,
     });
+    if (regPrivErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      handleRouteError(res, 'auth:register:createPrivacy', regPrivErr, 'DB_WRITE_FAILED');
+      return;
+    }
     if (parsed.data.role === 'teaching_assistant') {
-      await admin.from('role_permissions').insert({
+      const { error: taErr } = await admin.from('role_permissions').upsert({
         user_id: userId,
         assigned_by: userId,
         manage_lessons: false,
         grade_assignments: false,
         moderate_comments: false,
         manage_live_attendance: false,
-      });
+      }, { onConflict: 'user_id' });
+      if (taErr) {
+        await admin.auth.admin.deleteUser(userId).catch(() => {});
+        handleRouteError(res, 'auth:register:createTaPermissions', taErr, 'DB_WRITE_FAILED');
+        return;
+      }
     }
-    await createUniqueFriendshipCodeSupabase(userId, now);
+    try {
+      await createUniqueFriendshipCodeSupabase(userId, now);
+    } catch (codeErr) {
+      await admin.auth.admin.deleteUser(userId).catch(() => {});
+      handleRouteError(res, 'auth:register:createFriendshipCode', codeErr, 'DB_WRITE_FAILED');
+      return;
+    }
 
     recordAuditLog(userId, 'user_registered', 'user', userId, {
       role: parsed.data.role,
@@ -454,12 +640,12 @@ authRouter.post('/auth/register', async (req, res) => {
     | { registration_enabled: number }
     | undefined;
   if (regSetting && regSetting.registration_enabled === 0) {
-    res.status(403).json({ error: 'New registrations are currently disabled by the administrator.' });
+    sendSmartError(res, 403, 'REGISTRATION_DISABLED');
     return;
   }
 
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(emailLower)) {
-    res.status(409).json({ error: 'An account with this email already exists' });
+    sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
     return;
   }
 
@@ -543,12 +729,12 @@ authRouter.post('/auth/register', async (req, res) => {
       createdAt: now,
     },
   });
-});
+}));
 
-authRouter.post('/auth/login', async (req, res) => {
+authRouter.post('/auth/login', asyncHandler(async (req, res) => {
   const ip = req.ip || 'local';
   if (!checkRateLimit(`login:${ip}`, 25, 60_000)) {
-    res.status(429).json({ error: 'Too many login attempts. Please wait a minute.' });
+    sendSmartError(res, 429, 'RATE_LIMITED');
     return;
   }
 
@@ -558,7 +744,7 @@ authRouter.post('/auth/login', async (req, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Email and password are required' });
+    sendZodValidationError(res, parsed.error);
     return;
   }
 
@@ -574,52 +760,72 @@ authRouter.post('/auth/login', async (req, res) => {
       password: parsed.data.password,
     });
     if (error || !data.session || !data.user) {
-      res.status(401).json({ error: error?.message || 'Invalid email or password' });
+      handleRouteError(res, 'auth:login:supabase', error || new Error('Invalid login credentials'), 'INVALID_CREDENTIALS');
       return;
     }
 
-    const { data: profile } = await admin
+    let { data: profile, error: profErr } = await admin
       .from('profiles')
       .select('id, email, full_name, role, account_type_label, teacher_status, account_status, xp_total, avatar_url, bio, created_at, deleted_at')
       .eq('id', data.user.id)
       .maybeSingle();
 
-    if (!profile || profile.deleted_at) {
-      res.status(403).json({ error: 'Account profile not found or removed' });
-      return;
+    if (profErr && isMissingColumnPostgrestError(profErr)) {
+      const fallback = await admin
+        .from('profiles')
+        .select('id, email, full_name, role, account_type_label, teacher_status, xp_total, avatar_url, bio, created_at')
+        .eq('id', data.user.id)
+        .maybeSingle();
+      profile = fallback.data as typeof profile;
+      profErr = fallback.error;
     }
-    if (profile.account_status === 'suspended') {
-      res.status(403).json({ error: 'This account has been suspended by an administrator.' });
-      return;
-    }
-    if (profile.account_status === 'inactive') {
-      res.status(403).json({ error: 'This account is currently deactivated.' });
+
+    if (profErr) {
+      handleRouteError(res, 'auth:login:profileRead', profErr, 'SERVICE_UNAVAILABLE');
       return;
     }
 
-    await admin
-      .from('profiles')
-      .update({
-        is_online: true,
-        last_seen_at: now,
-        last_sign_in_at: now,
-        email_verified: Boolean(data.user.email_confirmed_at),
-      })
-      .eq('id', profile.id);
+    if (!profile || profile.deleted_at) {
+      sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
+      return;
+    }
+    if (profile.account_status === 'suspended') {
+      sendSmartError(res, 403, 'ACCOUNT_SUSPENDED');
+      return;
+    }
+    if (profile.account_status === 'inactive') {
+      sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
+      return;
+    }
+
+    const resolvedRole = normalizeRole(profile.role) || 'student';
+
+    void Promise.resolve(
+      admin
+        .from('profiles')
+        .update({
+          is_online: true,
+          last_seen_at: now,
+          last_sign_in_at: now,
+          email_verified: Boolean(data.user.email_confirmed_at),
+        })
+        .eq('id', profile.id)
+    ).catch(() => {});
 
     res.json({
       token: data.session.access_token,
       refreshToken: data.session.refresh_token,
+      expiresAt: data.session.expires_at,
       user: {
         id: profile.id,
         email: profile.email,
         fullName: profile.full_name,
-        role: profile.role,
-        accountTypeLabel: profile.account_type_label,
-        teacherStatus: profile.teacher_status,
-        accountStatus: profile.account_status,
+        role: resolvedRole,
+        accountTypeLabel: profile.account_type_label || 'student',
+        teacherStatus: profile.teacher_status || 'none',
+        accountStatus: (profile.account_status as 'active' | 'inactive' | 'suspended') || 'active',
         xpTotal: profile.xp_total || 0,
-        avatarUrl: profile.avatar_url,
+        avatarUrl: profile.avatar_url || null,
         bio: profile.bio || '',
         createdAt: profile.created_at,
         lastSignInAt: now,
@@ -652,15 +858,15 @@ authRouter.post('/auth/login', async (req, res) => {
     | undefined;
 
   if (!row || row.deleted_at || !verifyPassword(parsed.data.password, row.password_hash)) {
-    res.status(401).json({ error: 'Invalid email or password' });
+    sendSmartError(res, 401, 'INVALID_CREDENTIALS');
     return;
   }
   if (row.account_status === 'suspended') {
-    res.status(403).json({ error: 'This account has been suspended by an administrator.' });
+    sendSmartError(res, 403, 'ACCOUNT_SUSPENDED');
     return;
   }
   if (row.account_status === 'inactive') {
-    res.status(403).json({ error: 'This account is currently deactivated.' });
+    sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
     return;
   }
 
@@ -684,31 +890,115 @@ authRouter.post('/auth/login', async (req, res) => {
       lastSignInAt: now,
     },
   });
-});
+}));
 
-authRouter.post('/auth/logout', requireAuth, async (req: AuthedRequest, res) => {
+authRouter.post('/auth/refresh', asyncHandler(async (req, res) => {
+  const schema = z.object({ refreshToken: z.string().min(10) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    sendSmartError(res, 401, 'SESSION_EXPIRED');
+    return;
+  }
+
+  const admin = getSupabaseAdmin();
+  const anon = getSupabaseAnon();
+  if (!admin || !anon) {
+    sendSmartError(res, 401, 'SESSION_EXPIRED');
+    return;
+  }
+
+  const { data, error } = await anon.auth.refreshSession({
+    refresh_token: parsed.data.refreshToken,
+  });
+
+  if (error || !data?.session || !data?.user) {
+    const kind = classifySupabaseGetUserError(error);
+    if (kind === 'service_error') {
+      sendSmartError(res, 503, 'SERVICE_UNAVAILABLE');
+      return;
+    }
+    sendSmartError(res, 401, 'SESSION_EXPIRED');
+    return;
+  }
+
+  let { data: profile, error: profErr } = await admin
+    .from('profiles')
+    .select('id, email, full_name, role, account_type_label, teacher_status, account_status, xp_total, avatar_url, bio, created_at, deleted_at')
+    .eq('id', data.user.id)
+    .maybeSingle();
+
+  if (profErr && isMissingColumnPostgrestError(profErr)) {
+    const fallback = await admin
+      .from('profiles')
+      .select('id, email, full_name, role, account_type_label, teacher_status, xp_total, avatar_url, bio, created_at')
+      .eq('id', data.user.id)
+      .maybeSingle();
+    profile = fallback.data as typeof profile;
+    profErr = fallback.error;
+  }
+
+  if (profErr) {
+    sendSmartError(res, 503, 'SERVICE_UNAVAILABLE');
+    return;
+  }
+  if (!profile || profile.deleted_at) {
+    sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
+    return;
+  }
+  if (profile.account_status === 'suspended') {
+    sendSmartError(res, 403, 'ACCOUNT_SUSPENDED');
+    return;
+  }
+  if (profile.account_status === 'inactive') {
+    sendSmartError(res, 403, 'ACCOUNT_INACTIVE');
+    return;
+  }
+
+  res.json({
+    token: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+    expiresAt: data.session.expires_at,
+    user: {
+      id: profile.id,
+      email: profile.email,
+      fullName: profile.full_name,
+      role: normalizeRole(profile.role) || 'student',
+      accountTypeLabel: profile.account_type_label || 'student',
+      teacherStatus: profile.teacher_status || 'none',
+      accountStatus: (profile.account_status as 'active' | 'inactive' | 'suspended') || 'active',
+      xpTotal: profile.xp_total || 0,
+      avatarUrl: profile.avatar_url || null,
+      bio: profile.bio || '',
+      createdAt: profile.created_at,
+    },
+  });
+}));
+
+authRouter.post('/auth/logout', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const now = new Date().toISOString();
   if (req.user) {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('profiles').update({ is_online: false, last_seen_at: now }).eq('id', req.user.id);
+      await Promise.resolve(
+        admin.from('profiles').update({ is_online: false, last_seen_at: now }).eq('id', req.user.id)
+      ).catch(() => {});
     } else {
       db.prepare('UPDATE users SET is_online = 0, last_seen_at = ? WHERE id = ?').run(now, req.user.id);
     }
   }
   res.json({ ok: true });
-});
+}));
 
 authRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   res.json({ user: req.user });
 });
 
 // Password reset request (Supabase email reset when configured, local token fallback otherwise)
-authRouter.post('/auth/reset-password/request', async (req, res) => {
+authRouter.post('/auth/reset-password/request', asyncHandler(async (req, res) => {
   const schema = z.object({ email: z.string().email() });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Valid email is required' });
+    sendZodValidationError(res, parsed.error, 'INVALID_EMAIL');
     return;
   }
   const emailLower = parsed.data.email.trim().toLowerCase();
@@ -720,7 +1010,7 @@ authRouter.post('/auth/reset-password/request', async (req, res) => {
       redirectTo: redirectOrigin ? `${redirectOrigin}/reset-password` : undefined,
     });
     if (error) {
-      res.status(400).json({ error: error.message });
+      handleRouteError(res, 'auth:resetPasswordRequest', error, 'UNKNOWN_ERROR');
       return;
     }
     res.json({
@@ -754,11 +1044,14 @@ authRouter.post('/auth/reset-password/request', async (req, res) => {
     devResetToken: process.env.NODE_ENV !== 'production' ? token : undefined,
     expiresAt,
   });
-});
+}));
 
 authRouter.post('/auth/reset-password/confirm', (req, res) => {
   if (isSupabaseServerEnabled()) {
-    res.status(400).json({ error: 'Use the email recovery link sent by Supabase Auth.' });
+    sendSmartError(res, 400, 'RESET_TOKEN_INVALID', {
+      overrideAr: 'استخدم رابط استعادة كلمة المرور المرسل إلى بريدك الإلكتروني.',
+      overrideEn: 'Please open the password reset link sent to your email address.',
+    });
     return;
   }
   const schema = z.object({
@@ -767,7 +1060,7 @@ authRouter.post('/auth/reset-password/confirm', (req, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Token and new password (min 8 chars) are required' });
+    sendZodValidationError(res, parsed.error);
     return;
   }
   const row = db
@@ -777,7 +1070,7 @@ authRouter.post('/auth/reset-password/confirm', (req, res) => {
     | undefined;
 
   if (!row || row.used || new Date(row.expires_at).getTime() < Date.now()) {
-    res.status(400).json({ error: 'Invalid or expired reset token' });
+    sendSmartError(res, 400, 'RESET_TOKEN_INVALID');
     return;
   }
 
@@ -796,7 +1089,7 @@ authRouter.post('/auth/reset-password/confirm', (req, res) => {
 });
 
 // Profile management
-authRouter.patch('/profile', requireAuth, async (req: AuthedRequest, res) => {
+authRouter.patch('/profile', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const schema = z.object({
     fullName: z.string().min(2).max(100),
     bio: z.string().max(500).default(''),
@@ -804,7 +1097,7 @@ authRouter.patch('/profile', requireAuth, async (req: AuthedRequest, res) => {
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid profile details' });
+    sendZodValidationError(res, parsed.error);
     return;
   }
 
@@ -820,7 +1113,11 @@ authRouter.patch('/profile', requireAuth, async (req: AuthedRequest, res) => {
       updated_at: now,
     };
     if (parsed.data.accountTypeLabel) updatePayload.account_type_label = parsed.data.accountTypeLabel;
-    await admin.from('profiles').update(updatePayload).eq('id', req.user!.id);
+    const { error: updErr } = await admin.from('profiles').update(updatePayload).eq('id', req.user!.id);
+    if (updErr) {
+      handleRouteError(res, 'profile:update:supabase', updErr, 'DB_WRITE_FAILED');
+      return;
+    }
     res.json({ ok: true });
     return;
   }
@@ -836,39 +1133,57 @@ authRouter.patch('/profile', requireAuth, async (req: AuthedRequest, res) => {
   );
 
   res.json({ ok: true });
-});
+}));
 
-authRouter.post('/profile/avatar', requireAuth, avatarUpload.single('avatar'), async (req: AuthedRequest, res) => {
-  if (!req.file) {
-    res.status(400).json({ error: 'No image file uploaded' });
-    return;
-  }
-  try {
-    const uploaded = await uploadMediaBuffer({
-      buffer: req.file.buffer,
-      originalName: req.file.originalname,
-      mimeType: req.file.mimetype,
-      folder: 'avatars',
-    });
-    const now = new Date().toISOString();
-    const admin = getSupabaseAdmin();
-    if (admin) {
-      await admin.from('profiles').update({ avatar_url: uploaded.fileUrl, updated_at: now }).eq('id', req.user!.id);
-    } else {
-      db.prepare('UPDATE users SET avatar_url = ?, updated_at = ? WHERE id = ?').run(
-        uploaded.fileUrl,
-        now,
-        req.user!.id
-      );
+authRouter.post(
+  '/profile/avatar',
+  requireAuth,
+  wrapMulterUpload(avatarUpload.single('avatar'), UPLOAD_POLICIES.AVATAR),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const avatarMeta = {
+      maxSizeMb: UPLOAD_POLICIES.AVATAR.maxSizeMb,
+      acceptedFormatsAr: UPLOAD_POLICIES.AVATAR.acceptedFormatsAr,
+      acceptedFormatsEn: UPLOAD_POLICIES.AVATAR.acceptedFormatsEn,
+      isImageOnly: UPLOAD_POLICIES.AVATAR.isImageOnly,
+    };
+    if (!req.file) {
+      sendSmartError(res, 400, 'NO_FILE_SELECTED', { meta: avatarMeta });
+      return;
     }
-    res.json({ avatarUrl: uploaded.fileUrl });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Avatar upload failed' });
-  }
-});
+    try {
+      const uploaded = await uploadMediaBuffer({
+        buffer: req.file.buffer,
+        originalName: req.file.originalname,
+        mimeType: req.file.mimetype,
+        folder: 'avatars',
+      });
+      const now = new Date().toISOString();
+      const admin = getSupabaseAdmin();
+      if (admin) {
+        const { error: updErr } = await admin
+          .from('profiles')
+          .update({ avatar_url: uploaded.fileUrl, updated_at: now })
+          .eq('id', req.user!.id);
+        if (updErr) {
+          handleRouteError(res, 'profile:avatar:supabaseUpdate', updErr, 'DB_WRITE_FAILED');
+          return;
+        }
+      } else {
+        db.prepare('UPDATE users SET avatar_url = ?, updated_at = ? WHERE id = ?').run(
+          uploaded.fileUrl,
+          now,
+          req.user!.id
+        );
+      }
+      res.json({ avatarUrl: uploaded.fileUrl });
+    } catch (err) {
+      handleRouteError(res, 'profile:avatar', err, 'UPLOAD_FAILED', avatarMeta);
+    }
+  })
+);
 
 // Privacy settings
-authRouter.get('/profile/privacy', requireAuth, async (req: AuthedRequest, res) => {
+authRouter.get('/profile/privacy', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const admin = getSupabaseAdmin();
   if (admin) {
     const { data: row } = await admin
@@ -932,9 +1247,9 @@ authRouter.get('/profile/privacy', requireAuth, async (req: AuthedRequest, res) 
       friendRequestPolicy: row.friend_request_policy,
     },
   });
-});
+}));
 
-authRouter.put('/profile/privacy', requireAuth, async (req: AuthedRequest, res) => {
+authRouter.put('/profile/privacy', requireAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const schema = z.object({
     profilePhotoVisibility: z.enum(['everyone', 'friends', 'only_me']),
     biographyVisibility: z.enum(['everyone', 'friends', 'only_me']),
@@ -947,25 +1262,32 @@ authRouter.put('/profile/privacy', requireAuth, async (req: AuthedRequest, res) 
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid privacy configuration' });
+    sendZodValidationError(res, parsed.error);
     return;
   }
 
   const now = new Date().toISOString();
   const admin = getSupabaseAdmin();
   if (admin) {
-    await admin.from('privacy_settings').upsert({
-      user_id: req.user!.id,
-      profile_photo_visibility: parsed.data.profilePhotoVisibility,
-      biography_visibility: parsed.data.biographyVisibility,
-      friends_list_visibility: parsed.data.friendsListVisibility,
-      account_type_visibility: parsed.data.accountTypeVisibility,
-      online_status_visibility: parsed.data.onlineStatusVisibility,
-      last_seen_visibility: parsed.data.lastSeenVisibility,
-      discoverability: parsed.data.discoverability,
-      friend_request_policy: parsed.data.friendRequestPolicy,
-      updated_at: now,
-    });
+    const { error: privUpdErr } = await admin.from('privacy_settings').upsert(
+      {
+        user_id: req.user!.id,
+        profile_photo_visibility: parsed.data.profilePhotoVisibility,
+        biography_visibility: parsed.data.biographyVisibility,
+        friends_list_visibility: parsed.data.friendsListVisibility,
+        account_type_visibility: parsed.data.accountTypeVisibility,
+        online_status_visibility: parsed.data.onlineStatusVisibility,
+        last_seen_visibility: parsed.data.lastSeenVisibility,
+        discoverability: parsed.data.discoverability,
+        friend_request_policy: parsed.data.friendRequestPolicy,
+        updated_at: now,
+      },
+      { onConflict: 'user_id' }
+    );
+    if (privUpdErr) {
+      handleRouteError(res, 'profile:privacy:supabase', privUpdErr, 'DB_WRITE_FAILED');
+      return;
+    }
     recordAuditLog(req.user!.id, 'privacy_updated', 'user', req.user!.id);
     res.json({ ok: true });
     return;
@@ -998,67 +1320,65 @@ authRouter.put('/profile/privacy', requireAuth, async (req: AuthedRequest, res) 
 
   recordAuditLog(req.user!.id, 'privacy_updated', 'user', req.user!.id);
   res.json({ ok: true });
-});
+}));
 
 // Public / privacy-filtered profile lookup (never exposes email or friendship code!)
-authRouter.get('/users/:id/public', optionalAuth, (req: AuthedRequest, res) => {
+authRouter.get('/users/:id/public', optionalAuth, asyncHandler(async (req: AuthedRequest, res) => {
   const targetId = req.params.id;
   if (isSupabaseServerEnabled()) {
     const admin = getSupabaseAdmin()!;
-    void (async () => {
-      const { data: row } = await admin
-        .from('profiles')
-        .select('id, full_name, role, account_type_label, avatar_url, bio, teacher_status, xp_total, is_online, last_seen_at, created_at')
-        .eq('id', targetId)
-        .is('deleted_at', null)
-        .maybeSingle();
-      if (!row) {
-        res.status(404).json({ error: 'User not found' });
-        return;
-      }
-      const { data: privRow } = await admin.from('privacy_settings').select('*').eq('user_id', targetId).maybeSingle();
-      const settings: PrivacySettings = privRow
-        ? {
-            userId: privRow.user_id,
-            profilePhotoVisibility: privRow.profile_photo_visibility,
-            biographyVisibility: privRow.biography_visibility,
-            friendsListVisibility: privRow.friends_list_visibility,
-            accountTypeVisibility: privRow.account_type_visibility,
-            onlineStatusVisibility: privRow.online_status_visibility,
-            lastSeenVisibility: privRow.last_seen_visibility,
-            discoverability: privRow.discoverability,
-            friendRequestPolicy: privRow.friend_request_policy,
-          }
-        : getDefaultPrivacySettings(targetId, row.account_type_label as AccountTypeLabel);
+    const { data: row } = await admin
+      .from('profiles')
+      .select('id, full_name, role, account_type_label, avatar_url, bio, teacher_status, xp_total, is_online, last_seen_at, created_at')
+      .eq('id', targetId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (!row) {
+      sendSmartError(res, 404, 'NOT_FOUND');
+      return;
+    }
+    const { data: privRow } = await admin.from('privacy_settings').select('*').eq('user_id', targetId).maybeSingle();
+    const settings: PrivacySettings = privRow
+      ? {
+          userId: privRow.user_id,
+          profilePhotoVisibility: privRow.profile_photo_visibility,
+          biographyVisibility: privRow.biography_visibility,
+          friendsListVisibility: privRow.friends_list_visibility,
+          accountTypeVisibility: privRow.account_type_visibility,
+          onlineStatusVisibility: privRow.online_status_visibility,
+          lastSeenVisibility: privRow.last_seen_visibility,
+          discoverability: privRow.discoverability,
+          friendRequestPolicy: privRow.friend_request_policy,
+        }
+      : getDefaultPrivacySettings(targetId, row.account_type_label as AccountTypeLabel);
 
-      const targetProfile: UserProfile = {
-        id: row.id,
-        email: '',
-        fullName: row.full_name,
-        role: row.role as UserRole,
-        accountTypeLabel: row.account_type_label as AccountTypeLabel,
-        avatarUrl: row.avatar_url,
-        bio: row.bio || '',
-        teacherStatus: row.teacher_status as UserProfile['teacherStatus'],
-        xpTotal: row.xp_total || 0,
-        isOnline: Boolean(row.is_online),
-        lastSeenAt: row.last_seen_at,
-        createdAt: row.created_at,
-      };
-      const viewerId = req.user?.id;
-      const isSelf = viewerId === targetId;
-      const isAdmin = req.user?.role === 'admin' || req.user?.role === 'super_admin';
-      const previewAs = req.query.previewAs as string | undefined;
-      if (isSelf && previewAs === 'stranger') {
-        res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf: false, isAdmin: false, isFriend: false, isFriendOfFriend: false, isBlocked: false }) });
-        return;
-      }
-      if (isSelf && previewAs === 'friend') {
-        res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf: false, isAdmin: false, isFriend: true, isFriendOfFriend: false, isBlocked: false }) });
-        return;
-      }
-      res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf, isAdmin, isFriend: false, isFriendOfFriend: false, isBlocked: false }) });
-    })();
+    const targetProfile: UserProfile = {
+      id: row.id,
+      email: '',
+      fullName: row.full_name,
+      role: row.role as UserRole,
+      accountTypeLabel: row.account_type_label as AccountTypeLabel,
+      avatarUrl: row.avatar_url,
+      bio: row.bio || '',
+      teacherStatus: row.teacher_status as UserProfile['teacherStatus'],
+      xpTotal: row.xp_total || 0,
+      isOnline: Boolean(row.is_online),
+      lastSeenAt: row.last_seen_at,
+      createdAt: row.created_at,
+    };
+    const viewerId = req.user?.id;
+    const isSelf = viewerId === targetId;
+    const isAdmin = req.user?.role === 'admin' || req.user?.role === 'super_admin';
+    const previewAs = req.query.previewAs as string | undefined;
+    if (isSelf && previewAs === 'stranger') {
+      res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf: false, isAdmin: false, isFriend: false, isFriendOfFriend: false, isBlocked: false }) });
+      return;
+    }
+    if (isSelf && previewAs === 'friend') {
+      res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf: false, isAdmin: false, isFriend: true, isFriendOfFriend: false, isBlocked: false }) });
+      return;
+    }
+    res.json({ profile: resolvePublicProfileView(targetProfile, settings, 0, { isSelf, isAdmin, isFriend: false, isFriendOfFriend: false, isBlocked: false }) });
     return;
   }
 
@@ -1084,7 +1404,7 @@ authRouter.get('/users/:id/public', optionalAuth, (req: AuthedRequest, res) => {
     | undefined;
 
   if (!row) {
-    res.status(404).json({ error: 'User not found' });
+    sendSmartError(res, 404, 'NOT_FOUND');
     return;
   }
 
@@ -1205,4 +1525,4 @@ authRouter.get('/users/:id/public', optionalAuth, (req: AuthedRequest, res) => {
       isBlocked,
     }),
   });
-});
+}));

@@ -17,9 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, getFriendlyClientError } from '../../lib/api';
 import { getSupabaseClient } from '../../lib/supabaseClient';
-import { EmptyState } from '../common/States';
+import { EmptyState, ErrorBanner } from '../common/States';
 import { MessageInfoModal } from './MessageInfoModal';
 import { NewConversationModal } from './NewConversationModal';
 import {
@@ -82,11 +82,13 @@ export function WhatsAppMessagesView() {
 
   const [conversations, setConversations] = useState<ChatConversation[]>([]);
   const [loadingConvs, setLoadingConvs] = useState(true);
+  const [convsError, setConvsError] = useState<unknown>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [mobilePane, setMobilePane] = useState<'list' | 'chat'>('list');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingMsgs, setLoadingMsgs] = useState(false);
+  const [msgsError, setMsgsError] = useState<unknown>(null);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [convFilter, setConvFilter] = useState<'all' | 'unread' | 'groups'>('all');
@@ -121,14 +123,15 @@ export function WhatsAppMessagesView() {
   }, []);
 
   const loadConversations = useCallback(async (autoSelectFirst = false) => {
+    setConvsError(null);
     try {
       const res = await apiFetch<{ conversations: ChatConversation[] }>('/api/messages/conversations');
       setConversations(res.conversations || []);
       if (autoSelectFirst && !activeConvIdRef.current && res.conversations?.[0]) {
         setActiveConvId(res.conversations[0].conversationId);
       }
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      setConvsError(err);
     } finally {
       setLoadingConvs(false);
     }
@@ -147,7 +150,7 @@ export function WhatsAppMessagesView() {
           prev.map((c) => (c.conversationId === convId ? { ...c, unreadCount: 0 } : c))
         );
       } catch {
-        // ignore
+        // ignore silent background read sync
       }
     },
     []
@@ -156,6 +159,7 @@ export function WhatsAppMessagesView() {
   const loadMessages = useCallback(
     async (convId: string) => {
       setLoadingMsgs(true);
+      setMsgsError(null);
       try {
         const res = await apiFetch<{ messages: ChatMessage[] }>(`/api/messages/${convId}`);
         setMessages(res.messages || []);
@@ -168,12 +172,13 @@ export function WhatsAppMessagesView() {
           await markConversationReadIfVisible(convId);
         }
       } catch (err) {
-        notify(err instanceof Error ? err.message : txt('تعذر تحميل الرسائل', 'Failed to load messages'), 'error');
+        setMsgsError(err);
+        notify(err, 'error');
       } finally {
         setLoadingMsgs(false);
       }
     },
-    [user?.id, markConversationReadIfVisible, notify, scrollToBottom, txt]
+    [user?.id, markConversationReadIfVisible, notify, scrollToBottom]
   );
 
   useEffect(() => {
@@ -456,7 +461,7 @@ export function WhatsAppMessagesView() {
       scrollToBottom('smooth');
       void loadConversations(false);
     } catch (err) {
-      notify(err instanceof Error ? err.message : txt('فشل إرسال الرسالة', 'Message action failed'), 'error');
+      notify(err, 'error');
     } finally {
       setSending(false);
     }
@@ -486,7 +491,7 @@ export function WhatsAppMessagesView() {
       setDeleteTarget(null);
       void loadConversations(false);
     } catch (err) {
-      notify(err instanceof Error ? err.message : txt('تعذر حذف الرسالة', 'Failed to delete message'), 'error');
+      notify(err, 'error');
     } finally {
       setDeleting(false);
     }
@@ -503,7 +508,7 @@ export function WhatsAppMessagesView() {
       const res = await apiFetch<MessageInfoResponse>(`/api/messages/${activeConvId}/${msg.id}/info`);
       setInfoData(res);
     } catch (err) {
-      setInfoError(err instanceof Error ? err.message : txt('تعذر جلب معلومات الرسالة', 'Unable to load message info'));
+      setInfoError(getFriendlyClientError(err, lang).fullText);
     } finally {
       setInfoLoading(false);
     }
@@ -518,7 +523,7 @@ export function WhatsAppMessagesView() {
       notify(txt('تم الإبلاغ عن الرسالة للمراجعة', 'Message reported for moderation review'), 'success');
       setSelectedMsgId(null);
     } catch (err) {
-      notify(err instanceof Error ? err.message : txt('فشل إرسال البلاغ', 'Failed to report message'), 'error');
+      notify(err, 'error');
     }
   };
 
@@ -629,6 +634,10 @@ export function WhatsAppMessagesView() {
             {loadingConvs ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 {txt('جاري تحميل المحادثات...', 'Loading conversations...')}
+              </div>
+            ) : Boolean(convsError) && conversations.length === 0 ? (
+              <div className="p-2">
+                <ErrorBanner error={convsError} onRetry={() => loadConversations(true)} />
               </div>
             ) : filteredConversations.length === 0 ? (
               <div className="p-6 text-center space-y-2">
@@ -793,6 +802,8 @@ export function WhatsAppMessagesView() {
                   <div className="py-12 text-center text-xs text-slate-500">
                     {txt('جاري تحميل الرسائل...', 'Loading messages...')}
                   </div>
+                ) : Boolean(msgsError) && messages.length === 0 ? (
+                  <ErrorBanner error={msgsError} onRetry={() => activeConvId && loadMessages(activeConvId)} />
                 ) : messages.length === 0 ? (
                   <div className="py-12 text-center text-xs text-slate-500">
                     {txt('لا توجد رسائل بعد. أرسل أول رسالة الآن!', 'No messages yet. Say hello!')}

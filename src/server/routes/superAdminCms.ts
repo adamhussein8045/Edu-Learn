@@ -21,27 +21,28 @@ import { broadcastServerEvent } from '../ws';
 import { getDefaultPrivacySettings } from '../../shared/privacy';
 import { generateFriendshipCode, hashFriendshipCode } from '../../shared/friendshipCode';
 import { sanitizeUserContent } from '../moderation';
+import { UPLOAD_POLICIES } from '../../shared/errorCatalog';
+import {
+  handleRouteError,
+  logServerError,
+  sendSmartError,
+  sendZodValidationError,
+  UnsupportedUploadTypeError,
+  wrapMulterUpload,
+} from '../errorHandler';
+import { isUuid } from '../../shared/authHelpers';
 
 export const superAdminCmsRouter = Router();
 superAdminCmsRouter.use(requireAuth, requireRoles('super_admin'));
 
 const mediaUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024 },
+  limits: { fileSize: UPLOAD_POLICIES.ADMIN_MEDIA.maxBytes },
   fileFilter: (_req, file, cb) => {
-    const allowed = [
-      'image/png',
-      'image/jpeg',
-      'image/webp',
-      'image/svg+xml',
-      'image/x-icon',
-      'image/vnd.microsoft.icon',
-      'application/pdf',
-    ];
-    if (allowed.includes(file.mimetype)) {
+    if (UPLOAD_POLICIES.ADMIN_MEDIA.acceptedMimeTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Unsupported file type (allowed: PNG, JPEG, WEBP, SVG, ICO, PDF max 8MB)'));
+      cb(new UnsupportedUploadTypeError(UPLOAD_POLICIES.ADMIN_MEDIA));
     }
   },
 });
@@ -49,13 +50,16 @@ const mediaUpload = multer({
 async function saveRevision(entityType: string, entityId: string, snapshot: unknown, editedBy: string): Promise<void> {
   const admin = getSupabaseAdmin();
   if (admin) {
-    await admin.from('content_revisions').insert({
+    const { error } = await admin.from('content_revisions').insert({
       entity_type: entityType,
       entity_id: entityId,
       snapshot_json: snapshot,
       edited_by: editedBy,
       created_at: new Date().toISOString(),
     });
+    if (error) {
+      logServerError('superAdmin:saveRevision', error, undefined, 'warn');
+    }
     return;
   }
   db.prepare(
@@ -108,6 +112,12 @@ superAdminCmsRouter.get(
           .order('created_at', { ascending: false })
           .limit(100),
       ]);
+
+      const analyticsErr = totalUsersRes.error || totalCoursesRes.error || auditLogsRes.error;
+      if (analyticsErr) {
+        handleRouteError(res, 'superAdmin:analytics', analyticsErr, 'DB_READ_FAILED');
+        return;
+      }
 
       const auditLogs = (auditLogsRes.data || []).map((row: Record<string, unknown>) => {
         const actor = row.profiles as { full_name?: string; email?: string } | null;
@@ -206,7 +216,7 @@ superAdminCmsRouter.get(
       query = query.order(sortField, { ascending: sortDir === 'asc' }).range(offset, offset + pageSize - 1);
       const { data: users, count, error } = await query;
       if (error) {
-        res.status(500).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:users:list', error, 'DB_READ_FAILED');
         return;
       }
 
@@ -279,13 +289,21 @@ superAdminCmsRouter.get(
     const userId = req.params.id;
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(userId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const { data: user, error } = await admin
         .from('profiles')
         .select('id, email, full_name, role, account_type_label, avatar_url, bio, teacher_status, account_status, email_verified, xp_total, is_online, last_seen_at, last_sign_in_at, created_at, updated_at')
         .eq('id', userId)
         .maybeSingle();
-      if (error || !user) {
-        res.status(404).json({ error: 'User not found' });
+      if (error) {
+        handleRouteError(res, 'superAdmin:users:detail', error, 'DB_READ_FAILED');
+        return;
+      }
+      if (!user) {
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       const [enrCount, courseCount, logs] = await Promise.all([
@@ -306,7 +324,7 @@ superAdminCmsRouter.get(
       .prepare('SELECT id, email, full_name, role, account_type_label, avatar_url, bio, teacher_status, account_status, email_verified, xp_total, is_online, last_seen_at, last_sign_in_at, created_at, updated_at FROM users WHERE id = ?')
       .get(userId);
     if (!user) {
-      res.status(404).json({ error: 'User not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     const enrollmentsCount = (db.prepare('SELECT COUNT(*) as c FROM enrollments WHERE student_id = ?').get(userId) as { c: number }).c;
@@ -329,7 +347,7 @@ superAdminCmsRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid user input', details: parsed.error.flatten() });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -348,13 +366,20 @@ superAdminCmsRouter.post(
         user_metadata: { full_name: fullName },
       });
       if (createErr || !created.user) {
-        const msg = createErr?.message || 'Unable to create Supabase user';
-        res.status(msg.toLowerCase().includes('already') ? 409 : 400).json({ error: msg });
+        handleRouteError(res, 'superAdmin:users:create', createErr || new Error('Create user failed'), 'DB_WRITE_FAILED');
         return;
       }
       const userId = created.user.id;
+      const rollbackAuthUser = async () => {
+        try {
+          await admin.auth.admin.deleteUser(userId);
+        } catch (rollbackErr) {
+          logServerError('superAdmin:users:rollbackDeleteUser', rollbackErr, undefined, 'warn');
+        }
+      };
+
       const priv = getDefaultPrivacySettings(userId, label);
-      await admin.from('profiles').insert({
+      const { error: profErr } = await admin.from('profiles').insert({
         id: userId,
         email: emailLower,
         full_name: fullName,
@@ -370,26 +395,57 @@ superAdminCmsRouter.post(
         created_at: now,
         updated_at: now,
       });
-      await admin.from('user_roles').upsert({ user_id: userId, role: parsed.data.role, assigned_by: req.user!.id });
-      await admin.from('privacy_settings').upsert({
-        user_id: userId,
-        profile_photo_visibility: priv.profilePhotoVisibility,
-        biography_visibility: priv.biographyVisibility,
-        friends_list_visibility: priv.friendsListVisibility,
-        account_type_visibility: priv.accountTypeVisibility,
-        online_status_visibility: priv.onlineStatusVisibility,
-        last_seen_visibility: priv.lastSeenVisibility,
-        discoverability: priv.discoverability,
-        friend_request_policy: priv.friendRequestPolicy,
-        updated_at: now,
-      });
+      if (profErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:users:insertProfile', profErr, 'DB_WRITE_FAILED');
+        return;
+      }
+
+      const { error: roleErr } = await admin
+        .from('user_roles')
+        .upsert({ user_id: userId, role: parsed.data.role, assigned_by: req.user!.id }, { onConflict: 'user_id,role' });
+      if (roleErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:users:upsertRole', roleErr, 'DB_WRITE_FAILED');
+        return;
+      }
+
+      const { error: privErr } = await admin.from('privacy_settings').upsert(
+        {
+          user_id: userId,
+          profile_photo_visibility: priv.profilePhotoVisibility,
+          biography_visibility: priv.biographyVisibility,
+          friends_list_visibility: priv.friendsListVisibility,
+          account_type_visibility: priv.accountTypeVisibility,
+          online_status_visibility: priv.onlineStatusVisibility,
+          last_seen_visibility: priv.lastSeenVisibility,
+          discoverability: priv.discoverability,
+          friend_request_policy: priv.friendRequestPolicy,
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (privErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:users:upsertPrivacy', privErr, 'DB_WRITE_FAILED');
+        return;
+      }
+
       const code = generateFriendshipCode();
-      await admin.from('friendship_codes').upsert({
-        user_id: userId,
-        code_encrypted_or_owner_only: code,
-        code_hash: hashFriendshipCode(code),
-        rotated_at: now,
-      });
+      const { error: codeErr } = await admin.from('friendship_codes').upsert(
+        {
+          user_id: userId,
+          code_encrypted_or_owner_only: code,
+          code_hash: hashFriendshipCode(code),
+          rotated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (codeErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:users:upsertCode', codeErr, 'DB_WRITE_FAILED');
+        return;
+      }
 
       recordAuditLog(req.user!.id, 'super_admin_created_user', 'user', userId, { email: emailLower, role: parsed.data.role });
       broadcastServerEvent('admin:refresh', { type: 'user_created', userId }, ['admin', 'super_admin']);
@@ -398,7 +454,7 @@ superAdminCmsRouter.post(
     }
 
     if (db.prepare('SELECT id FROM users WHERE email = ?').get(emailLower)) {
-      res.status(409).json({ error: 'Email already exists' });
+      sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
       return;
     }
     const id = randomUUID();
@@ -450,17 +506,17 @@ superAdminCmsRouter.patch(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid user update payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
     if (targetId === req.user!.id) {
       if (parsed.data.accountStatus && parsed.data.accountStatus !== 'active') {
-        res.status(400).json({ error: 'You cannot deactivate or suspend your own Super Admin account' });
+        sendSmartError(res, 400, 'CANNOT_MODIFY_SELF');
         return;
       }
       if (parsed.data.role && parsed.data.role !== 'super_admin') {
-        res.status(400).json({ error: 'You cannot demote your own Super Admin role' });
+        sendSmartError(res, 400, 'CANNOT_MODIFY_SELF');
         return;
       }
     }
@@ -469,9 +525,17 @@ superAdminCmsRouter.patch(
     const admin = getSupabaseAdmin();
 
     if (admin) {
-      const { data: existing } = await admin.from('profiles').select('*').eq('id', targetId).maybeSingle();
+      if (!isUuid(targetId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: existing, error: findErr } = await admin.from('profiles').select('*').eq('id', targetId).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'superAdmin:users:find', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!existing) {
-        res.status(404).json({ error: 'User not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
 
@@ -483,7 +547,7 @@ superAdminCmsRouter.patch(
           .eq('account_status', 'active')
           .is('deleted_at', null);
         if ((count || 0) <= 1) {
-          res.status(400).json({ error: 'Cannot remove or suspend the last active Super Admin' });
+          sendSmartError(res, 400, 'LAST_SUPER_ADMIN');
           return;
         }
       }
@@ -501,16 +565,26 @@ superAdminCmsRouter.patch(
 
       const { error } = await admin.from('profiles').update(updates).eq('id', targetId);
       if (error) {
-        res.status(500).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:users:update', error, 'DB_WRITE_FAILED');
         return;
       }
       if (parsed.data.role) {
-        await admin.from('user_roles').upsert({ user_id: targetId, role: parsed.data.role, assigned_by: req.user!.id });
+        const { error: roleErr } = await admin
+          .from('user_roles')
+          .upsert({ user_id: targetId, role: parsed.data.role, assigned_by: req.user!.id }, { onConflict: 'user_id,role' });
+        if (roleErr) {
+          handleRouteError(res, 'superAdmin:users:updateRole', roleErr, 'DB_WRITE_FAILED');
+          return;
+        }
       }
       if (parsed.data.accountStatus) {
-        await admin.auth.admin.updateUserById(targetId, {
+        const { error: banErr } = await admin.auth.admin.updateUserById(targetId, {
           ban_duration: parsed.data.accountStatus === 'active' ? 'none' : '876000h',
         });
+        if (banErr) {
+          handleRouteError(res, 'superAdmin:users:updateBan', banErr, 'DB_WRITE_FAILED');
+          return;
+        }
       }
 
       recordAuditLog(req.user!.id, 'super_admin_updated_user', 'user', targetId, updates);
@@ -523,7 +597,7 @@ superAdminCmsRouter.patch(
       | Record<string, unknown>
       | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'User not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     if (existing.role === 'super_admin' && ((parsed.data.role && parsed.data.role !== 'super_admin') || (parsed.data.accountStatus && parsed.data.accountStatus !== 'active'))) {
@@ -531,7 +605,7 @@ superAdminCmsRouter.patch(
         db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'super_admin' AND account_status = 'active' AND deleted_at IS NULL").get() as { c: number }
       ).c;
       if (activeSuperCount <= 1) {
-        res.status(400).json({ error: 'Cannot remove or suspend the last active Super Admin' });
+        sendSmartError(res, 400, 'LAST_SUPER_ADMIN');
         return;
       }
     }
@@ -589,30 +663,42 @@ superAdminCmsRouter.delete(
   asyncHandler(async (req: AuthedRequest, res) => {
     const targetId = req.params.id;
     if (targetId === req.user!.id) {
-      res.status(400).json({ error: 'You cannot delete your own active Super Admin account' });
+      sendSmartError(res, 400, 'CANNOT_MODIFY_SELF');
       return;
     }
 
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: existing } = await admin.from('profiles').select('id, email, role').eq('id', targetId).maybeSingle();
+      if (!isUuid(targetId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: existing, error: findErr } = await admin.from('profiles').select('id, email, role').eq('id', targetId).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'superAdmin:users:deleteFind', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!existing) {
-        res.status(404).json({ error: 'User not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       if (existing.role === 'super_admin') {
         const { count } = await admin.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'super_admin').is('deleted_at', null);
         if ((count || 0) <= 1) {
-          res.status(400).json({ error: 'Cannot delete the last Super Admin account' });
+          sendSmartError(res, 400, 'LAST_SUPER_ADMIN');
           return;
         }
       }
       const { error: authDelErr } = await admin.auth.admin.deleteUser(targetId);
       if (authDelErr) {
-        res.status(500).json({ error: `Supabase Auth delete failed: ${authDelErr.message}` });
+        handleRouteError(res, 'superAdmin:users:delete', authDelErr, 'DB_WRITE_FAILED');
         return;
       }
-      await admin.from('profiles').delete().eq('id', targetId);
+      const { error: profDelErr } = await admin.from('profiles').delete().eq('id', targetId);
+      if (profDelErr) {
+        handleRouteError(res, 'superAdmin:users:deleteProfile', profDelErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'super_admin_deleted_user', 'user', targetId, { email: existing.email });
       broadcastServerEvent('admin:refresh', { type: 'user_deleted', userId: targetId }, ['admin', 'super_admin']);
       res.json({ ok: true });
@@ -623,13 +709,13 @@ superAdminCmsRouter.delete(
       | { id: string; email: string; role: string }
       | undefined;
     if (!existing) {
-      res.status(404).json({ error: 'User not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     if (existing.role === 'super_admin') {
       const superCount = (db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'super_admin' AND deleted_at IS NULL").get() as { c: number }).c;
       if (superCount <= 1) {
-        res.status(400).json({ error: 'Cannot delete the last Super Admin account' });
+        sendSmartError(res, 400, 'LAST_SUPER_ADMIN');
         return;
       }
     }
@@ -648,7 +734,11 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin.from('site_settings').select('*').eq('id', 'default').maybeSingle();
+      const { data, error } = await admin.from('site_settings').select('*').eq('id', 'default').maybeSingle();
+      if (error) {
+        handleRouteError(res, 'superAdmin:siteSettings:get', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ settings: data });
       return;
     }
@@ -686,7 +776,7 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid site settings', details: parsed.error.flatten() });
+      sendZodValidationError(res, parsed.error);
       return;
     }
 
@@ -725,12 +815,16 @@ superAdminCmsRouter.put(
         updated_at: now,
       });
       if (error) {
-        res.status(500).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:siteSettings:update', error, 'DB_WRITE_FAILED');
         return;
       }
-      await admin
+      const { error: platErr } = await admin
         .from('platform_settings')
-        .upsert({ key: 'registration_enabled', value_json: d.registrationEnabled, updated_at: now });
+        .upsert({ key: 'registration_enabled', value_json: d.registrationEnabled, updated_at: now }, { onConflict: 'key' });
+      if (platErr) {
+        handleRouteError(res, 'superAdmin:siteSettings:platformSync', platErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'site_settings_updated', 'site_settings', 'default');
       broadcastServerEvent('cms:updated', { type: 'site_settings' });
       res.json({ ok: true });
@@ -821,7 +915,11 @@ superAdminCmsRouter.get(
     if (admin) {
       let q = admin.from('media_assets').select('*').is('deleted_at', null).order('created_at', { ascending: false });
       if (folder && folder !== 'all') q = q.eq('folder', folder);
-      const { data } = await q;
+      const { data, error } = await q;
+      if (error) {
+        handleRouteError(res, 'superAdmin:media:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ assets: data || [] });
       return;
     }
@@ -834,10 +932,16 @@ superAdminCmsRouter.get(
 
 superAdminCmsRouter.post(
   '/super-admin/media/upload',
-  mediaUpload.single('file'),
+  wrapMulterUpload(mediaUpload.single('file'), UPLOAD_POLICIES.ADMIN_MEDIA),
   asyncHandler(async (req: AuthedRequest, res) => {
+    const mediaMeta = {
+      maxSizeMb: UPLOAD_POLICIES.ADMIN_MEDIA.maxSizeMb,
+      acceptedFormatsAr: UPLOAD_POLICIES.ADMIN_MEDIA.acceptedFormatsAr,
+      acceptedFormatsEn: UPLOAD_POLICIES.ADMIN_MEDIA.acceptedFormatsEn,
+      isImageOnly: UPLOAD_POLICIES.ADMIN_MEDIA.isImageOnly,
+    };
     if (!req.file) {
-      res.status(400).json({ error: 'Please choose a valid file to upload' });
+      sendSmartError(res, 400, 'NO_FILE_SELECTED', { meta: mediaMeta });
       return;
     }
     const folder = String(req.body.folder || 'general').replace(/[^a-z0-9_-]/gi, '') || 'general';
@@ -873,7 +977,7 @@ superAdminCmsRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(500).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:media:upload', error, 'UPLOAD_FAILED', mediaMeta);
         return;
       }
       recordAuditLog(req.user!.id, 'media_uploaded', 'media_asset', id, { folder, fileName: req.file.originalname });
@@ -897,20 +1001,32 @@ superAdminCmsRouter.delete(
     const id = req.params.id;
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: asset } = await admin.from('media_assets').select('*').eq('id', id).maybeSingle();
+      if (!isUuid(id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: asset, error: findErr } = await admin.from('media_assets').select('*').eq('id', id).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'superAdmin:media:find', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!asset) {
-        res.status(404).json({ error: 'Media asset not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       await removeMediaFromStorage(asset.storage_path);
-      await admin.from('media_assets').delete().eq('id', id);
+      const { error: delErr } = await admin.from('media_assets').delete().eq('id', id);
+      if (delErr) {
+        handleRouteError(res, 'superAdmin:media:delete', delErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'media_deleted', 'media_asset', id, { fileName: asset.file_name });
       res.json({ ok: true });
       return;
     }
     const asset = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(id) as { storage_path: string; file_name: string } | undefined;
     if (!asset) {
-      res.status(404).json({ error: 'Media asset not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     await removeMediaFromStorage(asset.storage_path);
@@ -928,7 +1044,11 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin.from('site_pages').select('*').order('sort_order', { ascending: true });
+      const { data, error } = await admin.from('site_pages').select('*').order('sort_order', { ascending: true });
+      if (error) {
+        handleRouteError(res, 'superAdmin:pages:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ pages: data || [] });
       return;
     }
@@ -950,7 +1070,7 @@ superAdminCmsRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid page input (slug must be lowercase letters/numbers/hyphens)' });
+      sendZodValidationError(res, parsed.error, 'INVALID_SLUG');
       return;
     }
     const id = randomUUID();
@@ -975,7 +1095,7 @@ superAdminCmsRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:pages:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'page_created', 'site_page', id, { slug: parsed.data.slug });
@@ -1018,15 +1138,19 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid page update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const { data: prev } = await admin.from('site_pages').select('*').eq('id', req.params.id).maybeSingle();
       if (prev) await saveRevision('site_page', req.params.id, prev, req.user!.id);
-      await admin
+      const { error } = await admin
         .from('site_pages')
         .update({
           title_ar: parsed.data.titleAr.trim(),
@@ -1038,6 +1162,10 @@ superAdminCmsRouter.put(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:pages:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'page_updated', 'site_page', req.params.id);
       broadcastServerEvent('cms:updated', { type: 'pages' });
       res.json({ ok: true });
@@ -1069,17 +1197,32 @@ superAdminCmsRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: page } = await admin.from('site_pages').select('*').eq('id', req.params.id).maybeSingle();
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: page, error: findErr } = await admin.from('site_pages').select('*').eq('id', req.params.id).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'superAdmin:pages:deleteFind', findErr, 'DB_READ_FAILED');
+        return;
+      }
       if (!page) {
-        res.status(404).json({ error: 'Page not found' });
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
       if (page.is_system) {
-        res.status(400).json({ error: 'System pages cannot be deleted; hide them instead.' });
+        sendSmartError(res, 400, 'CONFLICT', {
+          overrideAr: 'لا يمكن حذف صفحات النظام الأساسية، يمكنك إخفاؤها بدلاً من ذلك.',
+          overrideEn: 'Core system pages cannot be deleted; you can hide them instead.',
+        });
         return;
       }
       await saveRevision('site_page', req.params.id, page, req.user!.id);
-      await admin.from('site_pages').update({ deleted_at: now, updated_at: now }).eq('id', req.params.id);
+      const { error: delErr } = await admin.from('site_pages').update({ deleted_at: now, updated_at: now }).eq('id', req.params.id);
+      if (delErr) {
+        handleRouteError(res, 'superAdmin:pages:delete', delErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'page_soft_deleted', 'site_page', req.params.id);
       broadcastServerEvent('cms:updated', { type: 'pages' });
       res.json({ ok: true });
@@ -1087,11 +1230,14 @@ superAdminCmsRouter.delete(
     }
     const page = db.prepare('SELECT * FROM site_pages WHERE id = ?').get(req.params.id) as { is_system: number } | undefined;
     if (!page) {
-      res.status(404).json({ error: 'Page not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     if (page.is_system) {
-      res.status(400).json({ error: 'System pages cannot be deleted; hide them instead.' });
+      sendSmartError(res, 400, 'CONFLICT', {
+        overrideAr: 'لا يمكن حذف صفحات النظام الأساسية، يمكنك إخفاؤها بدلاً من ذلك.',
+        overrideEn: 'Core system pages cannot be deleted; you can hide them instead.',
+      });
       return;
     }
     await saveRevision('site_page', req.params.id, page, req.user!.id);
@@ -1108,7 +1254,15 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('site_pages').update({ deleted_at: null, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('site_pages').update({ deleted_at: null, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:pages:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE site_pages SET deleted_at = NULL, updated_at = ? WHERE id = ?').run(now, req.params.id);
     }
@@ -1129,7 +1283,11 @@ superAdminCmsRouter.get(
     if (admin) {
       let q = admin.from('site_sections').select('*').order('sort_order', { ascending: true });
       if (pageSlug) q = q.eq('page_slug', pageSlug);
-      const { data } = await q;
+      const { data, error } = await q;
+      if (error) {
+        handleRouteError(res, 'superAdmin:sections:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ sections: data || [] });
       return;
     }
@@ -1164,7 +1322,7 @@ superAdminCmsRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid section payload', details: parsed.error.flatten() });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
@@ -1199,7 +1357,7 @@ superAdminCmsRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:sections:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'section_created', 'site_section', id, { key: d.sectionKey });
@@ -1247,16 +1405,20 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid section update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const { data: prev } = await admin.from('site_sections').select('*').eq('id', req.params.id).maybeSingle();
       if (prev) await saveRevision('site_section', req.params.id, prev, req.user!.id);
-      await admin
+      const { error } = await admin
         .from('site_sections')
         .update({
           title_ar: d.titleAr.trim(),
@@ -1276,6 +1438,10 @@ superAdminCmsRouter.put(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:sections:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'section_updated', 'site_section', req.params.id);
       broadcastServerEvent('cms:updated', { type: 'sections' });
       res.json({ ok: true });
@@ -1306,14 +1472,20 @@ superAdminCmsRouter.post(
     const schema = z.object({ orderedIds: z.array(z.string().min(1)).min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid orderedIds array' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
       for (let i = 0; i < parsed.data.orderedIds.length; i++) {
-        await admin.from('site_sections').update({ sort_order: i + 1, updated_at: now }).eq('id', parsed.data.orderedIds[i]);
+        const sid = parsed.data.orderedIds[i];
+        if (!isUuid(sid)) continue;
+        const { error } = await admin.from('site_sections').update({ sort_order: i + 1, updated_at: now }).eq('id', sid);
+        if (error) {
+          handleRouteError(res, 'superAdmin:sections:reorder', error, 'DB_WRITE_FAILED');
+          return;
+        }
       }
     } else {
       const tx = db.transaction(() => {
@@ -1334,9 +1506,17 @@ superAdminCmsRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const { data: prev } = await admin.from('site_sections').select('*').eq('id', req.params.id).maybeSingle();
       if (prev) await saveRevision('site_section', req.params.id, prev, req.user!.id);
-      await admin.from('site_sections').update({ deleted_at: now, is_visible: false, updated_at: now }).eq('id', req.params.id);
+      const { error } = await admin.from('site_sections').update({ deleted_at: now, is_visible: false, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:sections:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       const prev = db.prepare('SELECT * FROM site_sections WHERE id = ?').get(req.params.id);
       if (prev) await saveRevision('site_section', req.params.id, prev, req.user!.id);
@@ -1354,7 +1534,15 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('site_sections').update({ deleted_at: null, is_visible: true, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('site_sections').update({ deleted_at: null, is_visible: true, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:sections:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE site_sections SET deleted_at = NULL, is_visible = 1, updated_at = ? WHERE id = ?').run(now, req.params.id);
     }
@@ -1372,7 +1560,11 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin.from('site_content').select('*').order('group_name', { ascending: true });
+      const { data, error } = await admin.from('site_content').select('*').order('group_name', { ascending: true });
+      if (error) {
+        handleRouteError(res, 'superAdmin:content:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ items: data || [] });
       return;
     }
@@ -1391,7 +1583,7 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid content payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const key = req.params.key.trim();
@@ -1400,7 +1592,7 @@ superAdminCmsRouter.put(
     if (admin) {
       const { data: prev } = await admin.from('site_content').select('*').eq('content_key', key).maybeSingle();
       if (prev) await saveRevision('site_content', key, prev, req.user!.id);
-      await admin.from('site_content').upsert(
+      const { error } = await admin.from('site_content').upsert(
         {
           content_key: key,
           group_name: parsed.data.groupName,
@@ -1412,6 +1604,10 @@ superAdminCmsRouter.put(
         },
         { onConflict: 'content_key' }
       );
+      if (error) {
+        handleRouteError(res, 'superAdmin:content:upsert', error, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'content_updated', 'site_content', key);
       broadcastServerEvent('cms:updated', { type: 'content' });
       res.json({ ok: true });
@@ -1442,7 +1638,15 @@ superAdminCmsRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('site_content').update({ deleted_at: now, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('site_content').update({ deleted_at: now, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:content:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE site_content SET deleted_at = ?, updated_at = ? WHERE id = ?').run(now, now, req.params.id);
     }
@@ -1458,7 +1662,15 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('site_content').update({ deleted_at: null, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('site_content').update({ deleted_at: null, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:content:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE site_content SET deleted_at = NULL, updated_at = ? WHERE id = ?').run(now, req.params.id);
     }
@@ -1483,14 +1695,14 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid FAQ items' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const payload = { items: parsed.data.items };
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('site_content').upsert(
+      const { error } = await admin.from('site_content').upsert(
         {
           content_key: 'faq.items_json',
           group_name: 'faq',
@@ -1501,6 +1713,10 @@ superAdminCmsRouter.put(
         },
         { onConflict: 'content_key' }
       );
+      if (error) {
+        handleRouteError(res, 'superAdmin:faq:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare("UPDATE cms_pages SET status = 'published', draft_content_json = ?, published_content_json = ?, updated_at = ? WHERE slug = 'faq'").run(
         JSON.stringify(payload),
@@ -1522,7 +1738,11 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin.from('navigation_items').select('*').order('sort_order', { ascending: true });
+      const { data, error } = await admin.from('navigation_items').select('*').order('sort_order', { ascending: true });
+      if (error) {
+        handleRouteError(res, 'superAdmin:navigation:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ items: data || [] });
       return;
     }
@@ -1545,7 +1765,7 @@ superAdminCmsRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid navigation item' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const id = randomUUID();
@@ -1571,7 +1791,7 @@ superAdminCmsRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:navigation:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'nav_item_created', 'navigation_item', id);
@@ -1605,14 +1825,18 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid navigation update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('navigation_items')
         .update({
           location: d.location,
@@ -1626,6 +1850,10 @@ superAdminCmsRouter.put(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:navigation:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(`
         UPDATE navigation_items SET location = ?, label_ar = ?, label_en = ?, href = ?, icon_name = ?, sort_order = ?, is_visible = ?, open_in_new_tab = ?, updated_at = ? WHERE id = ?
@@ -1643,7 +1871,15 @@ superAdminCmsRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('navigation_items').update({ deleted_at: now, is_visible: false, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('navigation_items').update({ deleted_at: now, is_visible: false, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:navigation:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE navigation_items SET deleted_at = ?, is_visible = 0, updated_at = ? WHERE id = ?').run(now, now, req.params.id);
     }
@@ -1659,7 +1895,15 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('navigation_items').update({ deleted_at: null, is_visible: true, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('navigation_items').update({ deleted_at: null, is_visible: true, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:navigation:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE navigation_items SET deleted_at = NULL, is_visible = 1, updated_at = ? WHERE id = ?').run(now, req.params.id);
     }
@@ -1676,7 +1920,11 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin.from('announcements').select('*').order('created_at', { ascending: false });
+      const { data, error } = await admin.from('announcements').select('*').order('created_at', { ascending: false });
+      if (error) {
+        handleRouteError(res, 'superAdmin:announcements:list', error, 'DB_READ_FAILED');
+        return;
+      }
       res.json({ announcements: data || [] });
       return;
     }
@@ -1700,7 +1948,7 @@ superAdminCmsRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid announcement input' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const id = randomUUID();
@@ -1727,7 +1975,7 @@ superAdminCmsRouter.post(
         .select('*')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'superAdmin:announcements:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'announcement_created', 'announcement', id);
@@ -1762,14 +2010,18 @@ superAdminCmsRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid announcement update' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const d = parsed.data;
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('announcements')
         .update({
           title_ar: d.titleAr.trim(),
@@ -1784,6 +2036,10 @@ superAdminCmsRouter.put(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:announcements:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(`
         UPDATE announcements SET title_ar = ?, title_en = ?, body_ar = ?, body_en = ?, link_url = ?, link_label_ar = ?, link_label_en = ?, variant = ?, is_active = ?, updated_at = ? WHERE id = ?
@@ -1801,7 +2057,15 @@ superAdminCmsRouter.delete(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('announcements').update({ deleted_at: now, is_active: false, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('announcements').update({ deleted_at: now, is_active: false, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:announcements:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE announcements SET deleted_at = ?, is_active = 0, updated_at = ? WHERE id = ?').run(now, now, req.params.id);
     }
@@ -1817,7 +2081,15 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('announcements').update({ deleted_at: null, is_active: true, updated_at: now }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('announcements').update({ deleted_at: null, is_active: true, updated_at: now }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'superAdmin:announcements:restore', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE announcements SET deleted_at = NULL, is_active = 1, updated_at = ? WHERE id = ?').run(now, req.params.id);
     }
@@ -1834,11 +2106,15 @@ superAdminCmsRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data } = await admin
+      const { data, error } = await admin
         .from('content_revisions')
         .select('id, entity_type, entity_id, snapshot_json, edited_by, created_at, profiles:edited_by(full_name)')
         .order('created_at', { ascending: false })
         .limit(50);
+      if (error) {
+        handleRouteError(res, 'superAdmin:revisions:list', error, 'DB_READ_FAILED');
+        return;
+      }
       const revisions = (data || []).map((r: Record<string, unknown>) => ({
         ...r,
         editor_name: (r.profiles as { full_name?: string } | null)?.full_name || null,
@@ -1864,22 +2140,37 @@ superAdminCmsRouter.post(
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      const { data: rev } = await admin.from('content_revisions').select('*').eq('id', revId).maybeSingle();
-      if (!rev) {
-        res.status(404).json({ error: 'Revision not found' });
+      if (!isUuid(revId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
         return;
       }
-      const snap = rev.snapshot_json as Record<string, unknown>;
+      const { data: rev, error: findErr } = await admin.from('content_revisions').select('*').eq('id', revId).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'superAdmin:revisions:find', findErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!rev) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const rawSnap = { ...(rev.snapshot_json as Record<string, unknown>) };
+      delete rawSnap.profiles;
+      delete rawSnap.categories;
+      let restoreError: unknown = null;
       if (rev.entity_type === 'site_settings') {
-        await admin.from('site_settings').upsert({ ...snap, id: 'default', updated_at: now });
+        restoreError = (await admin.from('site_settings').upsert({ ...rawSnap, id: 'default', updated_at: now })).error;
       } else if (rev.entity_type === 'site_section') {
-        await admin.from('site_sections').upsert({ ...snap, deleted_at: null, updated_at: now });
+        restoreError = (await admin.from('site_sections').upsert({ ...rawSnap, deleted_at: null, updated_at: now })).error;
       } else if (rev.entity_type === 'site_page') {
-        await admin.from('site_pages').upsert({ ...snap, deleted_at: null, updated_at: now });
+        restoreError = (await admin.from('site_pages').upsert({ ...rawSnap, deleted_at: null, updated_at: now })).error;
       } else if (rev.entity_type === 'site_content') {
-        await admin.from('site_content').upsert({ ...snap, deleted_at: null, updated_at: now });
+        restoreError = (await admin.from('site_content').upsert({ ...rawSnap, deleted_at: null, updated_at: now }, { onConflict: 'content_key' })).error;
       } else if (rev.entity_type === 'course') {
-        await admin.from('courses').upsert({ ...snap, deleted_at: null, updated_at: now });
+        restoreError = (await admin.from('courses').upsert({ ...rawSnap, deleted_at: null, updated_at: now })).error;
+      }
+      if (restoreError) {
+        handleRouteError(res, 'superAdmin:revisions:restore', restoreError, 'DB_WRITE_FAILED');
+        return;
       }
       recordAuditLog(req.user!.id, 'revision_restored', rev.entity_type, rev.entity_id, { revisionId: revId });
       broadcastServerEvent('cms:updated', { type: 'revision_restore' });
@@ -1891,7 +2182,7 @@ superAdminCmsRouter.post(
       | { entity_type: string; entity_id: string; snapshot_json: string }
       | undefined;
     if (!rev) {
-      res.status(404).json({ error: 'Revision not found' });
+      sendSmartError(res, 404, 'NOT_FOUND');
       return;
     }
     const snap = JSON.parse(rev.snapshot_json) as Record<string, unknown>;

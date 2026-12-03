@@ -1,10 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Award, BookOpen, PlusCircle, Send, ShieldAlert, Video } from 'lucide-react';
+import { Award, BookOpen, PlusCircle, Send, Video } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, getApiFieldError } from '../../lib/api';
 import { getLevelFromXp } from '../../shared/xpAndProgress';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { EmptyState, ErrorBanner, FieldError, LoadingSkeleton } from '../../components/common/States';
 
 // ==========================================
 // STUDENT DASHBOARD
@@ -12,6 +12,7 @@ import { EmptyState, LoadingSkeleton } from '../../components/common/States';
 export function StudentDashboard() {
   const { user, lang, t, openAiComingSoon } = useApp();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [overview, setOverview] = useState<{
     enrolledCourses: Array<{
       id: string;
@@ -29,7 +30,9 @@ export function StudentDashboard() {
   } | null>(null);
   const [meetings, setMeetings] = useState<Array<{ id: string; title: string; scheduled_for: string }>>([]);
 
-  useEffect(() => {
+  const loadStudentData = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     Promise.all([
       apiFetch<typeof overview>('/api/student/learning-overview'),
       apiFetch<NonNullable<typeof xpData>>('/api/xp/overview'),
@@ -40,11 +43,18 @@ export function StudentDashboard() {
         setXpData(xp);
         setMeetings(mt.meetings.slice(0, 3));
       })
-      .catch(() => {})
+      .catch((err) => {
+        setLoadError(err);
+      })
       .finally(() => setLoading(false));
   }, []);
 
+  useEffect(() => {
+    loadStudentData();
+  }, [loadStudentData]);
+
   if (loading) return <LoadingSkeleton rows={4} />;
+  if (loadError && !xpData) return <ErrorBanner error={loadError} onRetry={loadStudentData} />;
 
   const levelInfo = getLevelFromXp(xpData?.xpTotal ?? user?.xpTotal ?? 0);
 
@@ -64,6 +74,8 @@ export function StudentDashboard() {
           {t.sidebar.courses}
         </Link>
       </div>
+
+      {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadStudentData} />}
 
       {/* XP & Level Strip */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
@@ -208,6 +220,7 @@ export function TeacherDashboard() {
   const [courses, setCourses] = useState<Array<Record<string, unknown>>>([]);
   const [categories, setCategories] = useState<Array<{ id: string; name_ar: string; name_en: string }>>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [titleAr, setTitleAr] = useState('');
   const [titleEn, setTitleEn] = useState('');
@@ -218,9 +231,18 @@ export function TeacherDashboard() {
   const [priceEgp, setPriceEgp] = useState(0);
   const [lessonTitleAr, setLessonTitleAr] = useState('');
   const [lessonTitleEn, setLessonTitleEn] = useState('');
-  const [liveTitle, setLiveTitle] = useState('');
+  const [courseFormError, setCourseFormError] = useState<unknown>(null);
+  const [courseErrors, setCourseErrors] = useState<Record<string, string>>({});
+  const [savingCourse, setSavingCourse] = useState(false);
+  const [submittingReviewId, setSubmittingReviewId] = useState<string | null>(null);
 
-  const loadTeacherData = () => {
+  const [liveTitle, setLiveTitle] = useState('');
+  const [liveTitleError, setLiveTitleError] = useState('');
+  const [savingLive, setSavingLive] = useState(false);
+
+  const loadTeacherData = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     Promise.all([
       apiFetch<{ courses: Array<Record<string, unknown>> }>('/api/teacher/overview'),
       apiFetch<{ categories: typeof categories }>('/api/categories'),
@@ -230,29 +252,52 @@ export function TeacherDashboard() {
         setCategories(cats.categories);
         if (cats.categories[0]) setCategoryId(cats.categories[0].id);
       })
-      .catch(() => {})
+      .catch((err) => {
+        setLoadError(err);
+      })
       .finally(() => setLoading(false));
-  };
+  }, []);
 
   useEffect(() => {
     loadTeacherData();
-  }, []);
+  }, [loadTeacherData]);
 
   const handleCreateCourse = async (e: React.FormEvent) => {
     e.preventDefault();
+    setCourseFormError(null);
+    const nextErrors: Record<string, string> = {};
+    if (titleAr.trim().length < 3) {
+      nextErrors.titleAr = lang === 'ar' ? 'عنوان الدورة بالعربية يجب أن يكون 3 أحرف على الأقل.' : 'Arabic title must be at least 3 characters.';
+    }
+    if (titleEn.trim().length < 3) {
+      nextErrors.titleEn = lang === 'ar' ? 'عنوان الدورة بالإنجليزية يجب أن يكون 3 أحرف على الأقل.' : 'English title must be at least 3 characters.';
+    }
+    if (descriptionAr.trim().length < 10) {
+      nextErrors.descriptionAr = lang === 'ar' ? 'الوصف بالعربية يجب أن يكون 10 أحرف على الأقل.' : 'Arabic description must be at least 10 characters.';
+    }
+    if (descriptionEn.trim().length < 10) {
+      nextErrors.descriptionEn = lang === 'ar' ? 'الوصف بالإنجليزية يجب أن يكون 10 أحرف على الأقل.' : 'English description must be at least 10 characters.';
+    }
+    if (Object.keys(nextErrors).length > 0) {
+      setCourseErrors(nextErrors);
+      return;
+    }
+    setCourseErrors({});
+    setSavingCourse(true);
+
     try {
       await apiFetch('/api/courses', {
         method: 'POST',
         body: JSON.stringify({
           categoryId,
-          titleAr,
-          titleEn,
-          descriptionAr,
-          descriptionEn,
+          titleAr: titleAr.trim(),
+          titleEn: titleEn.trim(),
+          descriptionAr: descriptionAr.trim(),
+          descriptionEn: descriptionEn.trim(),
           difficulty,
           priceEgp: Number(priceEgp),
-          initialLessonTitleAr: lessonTitleAr || undefined,
-          initialLessonTitleEn: lessonTitleEn || undefined,
+          initialLessonTitleAr: lessonTitleAr.trim() || undefined,
+          initialLessonTitleEn: lessonTitleEn.trim() || undefined,
         }),
       });
       setTitleAr('');
@@ -264,35 +309,62 @@ export function TeacherDashboard() {
       notify(lang === 'ar' ? 'تم حفظ الدورة كمسودة' : 'Course saved as draft', 'success');
       loadTeacherData();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to create course', 'error');
+      setCourseFormError(err);
+      const serverErrs: Record<string, string> = {};
+      for (const k of ['titleAr', 'titleEn', 'descriptionAr', 'descriptionEn', 'priceEgp']) {
+        const msg = getApiFieldError(err, k, lang);
+        if (msg) serverErrs[k] = msg;
+      }
+      if (Object.keys(serverErrs).length > 0) setCourseErrors(serverErrs);
+      notify(err, 'error');
+    } finally {
+      setSavingCourse(false);
     }
   };
 
   const handleSubmitReview = async (courseId: string) => {
+    setSubmittingReviewId(courseId);
     try {
       await apiFetch(`/api/courses/${courseId}/submit-review`, { method: 'POST' });
       notify(lang === 'ar' ? 'تم إرسال الدورة لمراجعة الإدارة' : 'Submitted for admin review', 'success');
       loadTeacherData();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Submit failed', 'error');
+      notify(err, 'error');
+    } finally {
+      setSubmittingReviewId(null);
     }
   };
 
   const handleScheduleLive = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (liveTitle.trim().length < 3) {
+      setLiveTitleError(
+        lang === 'ar'
+          ? 'يرجى إدخال عنوان للجلسة المباشرة (3 أحرف على الأقل).'
+          : 'Please enter a session title (at least 3 characters).'
+      );
+      return;
+    }
+    setLiveTitleError('');
+    setSavingLive(true);
     try {
       await apiFetch('/api/live/meetings', {
         method: 'POST',
-        body: JSON.stringify({ title: liveTitle }),
+        body: JSON.stringify({ title: liveTitle.trim() }),
       });
       setLiveTitle('');
       notify(lang === 'ar' ? 'تم إنشاء غرفة الفصل المباشر' : 'Live classroom created', 'success');
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Could not schedule class', 'error');
+      notify(err, 'error');
+    } finally {
+      setSavingLive(false);
     }
   };
 
   if (loading) return <LoadingSkeleton rows={4} />;
+  if (loadError && courses.length === 0 && categories.length === 0) {
+    return <ErrorBanner error={loadError} onRetry={loadTeacherData} />;
+  }
 
   return (
     <div className="space-y-8">
@@ -315,6 +387,8 @@ export function TeacherDashboard() {
         </button>
       </div>
 
+      {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadTeacherData} />}
+
       {user?.teacherStatus !== 'approved' && (
         <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-4 text-sm text-amber-900 dark:text-amber-100">
           {lang === 'ar'
@@ -326,6 +400,7 @@ export function TeacherDashboard() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form
           onSubmit={handleCreateCourse}
+          noValidate
           className="lg:col-span-7 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4"
         >
           <div className="flex items-center gap-2 font-bold text-[#071A3D] dark:text-white">
@@ -333,44 +408,70 @@ export function TeacherDashboard() {
             <span>{lang === 'ar' ? 'إنشاء دورة جديدة (مسودة)' : 'Create New Course (Draft)'}</span>
           </div>
 
+          {Boolean(courseFormError) && <ErrorBanner error={courseFormError} />}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
-              required
-              minLength={3}
-              placeholder={lang === 'ar' ? 'عنوان الدورة بالعربية' : 'Title (Arabic)'}
-              value={titleAr}
-              onChange={(e) => setTitleAr(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
-            <input
-              required
-              minLength={3}
-              placeholder={lang === 'ar' ? 'عنوان الدورة بالإنجليزية' : 'Title (English)'}
-              value={titleEn}
-              onChange={(e) => setTitleEn(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
+            <div>
+              <input
+                required
+                minLength={3}
+                placeholder={lang === 'ar' ? 'عنوان الدورة بالعربية' : 'Title (Arabic)'}
+                value={titleAr}
+                onChange={(e) => {
+                  setTitleAr(e.target.value);
+                  setCourseErrors((prev) => ({ ...prev, titleAr: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={courseErrors.titleAr} />
+            </div>
+            <div>
+              <input
+                required
+                minLength={3}
+                placeholder={lang === 'ar' ? 'عنوان الدورة بالإنجليزية' : 'Title (English)'}
+                value={titleEn}
+                onChange={(e) => {
+                  setTitleEn(e.target.value);
+                  setCourseErrors((prev) => ({ ...prev, titleEn: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={courseErrors.titleEn} />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <textarea
-              required
-              minLength={10}
-              rows={2}
-              placeholder={lang === 'ar' ? 'الوصف بالعربية' : 'Description (Arabic)'}
-              value={descriptionAr}
-              onChange={(e) => setDescriptionAr(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
-            <textarea
-              required
-              minLength={10}
-              rows={2}
-              placeholder={lang === 'ar' ? 'الوصف بالإنجليزية' : 'Description (English)'}
-              value={descriptionEn}
-              onChange={(e) => setDescriptionEn(e.target.value)}
-              className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
+            <div>
+              <textarea
+                required
+                minLength={10}
+                rows={2}
+                placeholder={lang === 'ar' ? 'الوصف بالعربية' : 'Description (Arabic)'}
+                value={descriptionAr}
+                onChange={(e) => {
+                  setDescriptionAr(e.target.value);
+                  setCourseErrors((prev) => ({ ...prev, descriptionAr: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={courseErrors.descriptionAr} />
+            </div>
+            <div>
+              <textarea
+                required
+                minLength={10}
+                rows={2}
+                placeholder={lang === 'ar' ? 'الوصف بالإنجليزية' : 'Description (English)'}
+                value={descriptionEn}
+                onChange={(e) => {
+                  setDescriptionEn(e.target.value);
+                  setCourseErrors((prev) => ({ ...prev, descriptionEn: '' }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={courseErrors.descriptionEn} />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -421,31 +522,42 @@ export function TeacherDashboard() {
 
           <button
             type="submit"
-            disabled={user?.teacherStatus !== 'approved'}
+            disabled={user?.teacherStatus !== 'approved' || savingCourse}
             className="px-5 py-2.5 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-50"
           >
-            {lang === 'ar' ? 'حفظ المسودة' : 'Save Course Draft'}
+            {savingCourse ? t.common.loading : lang === 'ar' ? 'حفظ المسودة' : 'Save Course Draft'}
           </button>
         </form>
 
         <div className="lg:col-span-5 space-y-6">
           <form
             onSubmit={handleScheduleLive}
+            noValidate
             className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3"
           >
             <h2 className="font-bold text-[#071A3D] dark:text-white">
               {lang === 'ar' ? 'جدولة فصل مباشر (Edu Learn Live)' : 'Create Live Classroom'}
             </h2>
-            <input
-              required
-              minLength={3}
-              placeholder={lang === 'ar' ? 'عنوان الجلسة المباشرة' : 'Live Session Title'}
-              value={liveTitle}
-              onChange={(e) => setLiveTitle(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-            />
-            <button type="submit" className="px-4 py-2 rounded-xl bg-[#071A3D] dark:bg-[#1769FF] text-white text-sm font-semibold">
-              {t.common.create}
+            <div>
+              <input
+                required
+                minLength={3}
+                placeholder={lang === 'ar' ? 'عنوان الجلسة المباشرة' : 'Live Session Title'}
+                value={liveTitle}
+                onChange={(e) => {
+                  setLiveTitle(e.target.value);
+                  setLiveTitleError('');
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
+              />
+              <FieldError message={liveTitleError} />
+            </div>
+            <button
+              type="submit"
+              disabled={savingLive}
+              className="px-4 py-2 rounded-xl bg-[#071A3D] dark:bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60"
+            >
+              {savingLive ? t.common.loading : t.common.create}
             </button>
           </form>
 
@@ -487,8 +599,9 @@ export function TeacherDashboard() {
                 {c.status === 'draft' && (
                   <button
                     type="button"
+                    disabled={submittingReviewId === String(c.id)}
                     onClick={() => handleSubmitReview(String(c.id))}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1769FF] text-white text-xs font-semibold disabled:opacity-60"
                   >
                     <Send className="w-3.5 h-3.5" />
                     <span>{lang === 'ar' ? 'إرسال للمراجعة' : 'Submit for Review'}</span>
@@ -509,32 +622,70 @@ export function TeacherDashboard() {
 export function ParentDashboard() {
   const { lang, notify } = useApp();
   const [children, setChildren] = useState<Array<Record<string, unknown>>>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+
   const [childEmail, setChildEmail] = useState('');
   const [consentConfirmed, setConsentConfirmed] = useState(false);
+  const [childEmailError, setChildEmailError] = useState('');
+  const [consentError, setConsentError] = useState('');
+  const [linkError, setLinkError] = useState<unknown>(null);
+  const [linking, setLinking] = useState(false);
 
-  const loadChildren = () => {
+  const loadChildren = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     apiFetch<{ children: Array<Record<string, unknown>> }>('/api/parent/children')
       .then((res) => setChildren(res.children))
-      .catch(() => {});
-  };
+      .catch((err) => setLoadError(err))
+      .finally(() => setLoading(false));
+  }, []);
 
   useEffect(() => {
     loadChildren();
-  }, []);
+  }, [loadChildren]);
 
   const handleLinkChild = async (e: React.FormEvent) => {
     e.preventDefault();
+    setLinkError(null);
+    let hasErr = false;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(childEmail.trim())) {
+      setChildEmailError(
+        lang === 'ar' ? 'يرجى إدخال بريد إلكتروني صحيح لحساب الطالب.' : 'Please enter a valid student email address.'
+      );
+      hasErr = true;
+    } else {
+      setChildEmailError('');
+    }
+    if (!consentConfirmed) {
+      setConsentError(
+        lang === 'ar'
+          ? 'يجب تأكيد موافقة ولي الأمر قبل ربط حساب الطالب.'
+          : 'You must confirm guardian consent before linking a student account.'
+      );
+      hasErr = true;
+    } else {
+      setConsentError('');
+    }
+    if (hasErr) return;
+
+    setLinking(true);
     try {
       await apiFetch('/api/parent/link-child', {
         method: 'POST',
-        body: JSON.stringify({ childEmail, consentConfirmed }),
+        body: JSON.stringify({ childEmail: childEmail.trim(), consentConfirmed }),
       });
       setChildEmail('');
       setConsentConfirmed(false);
       notify(lang === 'ar' ? 'تم ربط حساب الابن بنجاح' : 'Child account linked', 'success');
       loadChildren();
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Linking failed', 'error');
+      setLinkError(err);
+      const emailErr = getApiFieldError(err, 'childEmail', lang);
+      if (emailErr) setChildEmailError(emailErr);
+      notify(err, 'error');
+    } finally {
+      setLinking(false);
     }
   };
 
@@ -546,34 +697,52 @@ export function ParentDashboard() {
 
       <form
         onSubmit={handleLinkChild}
+        noValidate
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 max-w-xl"
       >
         <h2 className="font-bold text-[#071A3D] dark:text-white">
           {lang === 'ar' ? 'ربط حساب طالب بموافقة ولي الأمر' : 'Link Student Account (Guardian Consent)'}
         </h2>
-        <input
-          type="email"
-          required
-          placeholder={lang === 'ar' ? 'البريد الإلكتروني لحساب الطالب' : 'Student Account Email'}
-          value={childEmail}
-          onChange={(e) => setChildEmail(e.target.value)}
-          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
-        />
-        <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+        {Boolean(linkError) && <ErrorBanner error={linkError} />}
+        <div>
           <input
-            type="checkbox"
-            checked={consentConfirmed}
-            onChange={(e) => setConsentConfirmed(e.target.checked)}
+            type="email"
             required
+            placeholder={lang === 'ar' ? 'البريد الإلكتروني لحساب الطالب' : 'Student Account Email'}
+            value={childEmail}
+            onChange={(e) => {
+              setChildEmail(e.target.value);
+              setChildEmailError('');
+            }}
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-[#F5F8FF] dark:bg-slate-800 text-sm"
           />
-          <span>
-            {lang === 'ar'
-              ? 'أقر بصفتي ولي الأمر القانوني بالموافقة على متابعة التقدم التعليمي لهذا الحساب.'
-              : 'I confirm guardian consent to oversee this student account’s learning progress.'}
-          </span>
-        </label>
-        <button type="submit" className="px-5 py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold">
-          {lang === 'ar' ? 'ربط الحساب' : 'Link Account'}
+          <FieldError message={childEmailError} />
+        </div>
+        <div>
+          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={consentConfirmed}
+              onChange={(e) => {
+                setConsentConfirmed(e.target.checked);
+                setConsentError('');
+              }}
+              required
+            />
+            <span>
+              {lang === 'ar'
+                ? 'أقر بصفتي ولي الأمر القانوني بالموافقة على متابعة التقدم التعليمي لهذا الحساب.'
+                : 'I confirm guardian consent to oversee this student account’s learning progress.'}
+            </span>
+          </label>
+          <FieldError message={consentError} />
+        </div>
+        <button
+          type="submit"
+          disabled={linking}
+          className="px-5 py-2 rounded-xl bg-[#1769FF] text-white text-sm font-semibold disabled:opacity-60"
+        >
+          {linking ? (lang === 'ar' ? 'جاري الربط...' : 'Linking...') : lang === 'ar' ? 'ربط الحساب' : 'Link Account'}
         </button>
       </form>
 
@@ -581,7 +750,10 @@ export function ParentDashboard() {
         <h2 className="text-lg font-bold text-[#071A3D] dark:text-white">
           {lang === 'ar' ? 'الأبناء المرتبطون' : 'Linked Children'}
         </h2>
-        {children.length === 0 ? (
+        {Boolean(loadError) && <ErrorBanner error={loadError} onRetry={loadChildren} />}
+        {loading ? (
+          <LoadingSkeleton rows={2} />
+        ) : children.length === 0 && !loadError ? (
           <EmptyState
             title={lang === 'ar' ? 'لا يوجد أبناء مرتبطون بعد' : 'No linked student accounts yet'}
             description={
@@ -622,6 +794,8 @@ export function ParentDashboard() {
 // ==========================================
 export function TeachingAssistantDashboard() {
   const { lang } = useApp();
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [perms, setPerms] = useState<{
     manage_lessons: number;
     grade_assignments: number;
@@ -629,13 +803,21 @@ export function TeachingAssistantDashboard() {
     manage_live_attendance: number;
   } | null>(null);
 
-  useEffect(() => {
+  const loadPerms = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
     apiFetch<{ permissions: typeof perms }>('/api/ta/my-permissions')
       .then((res) => setPerms(res.permissions))
-      .catch(() => {});
+      .catch((err) => setLoadError(err))
+      .finally(() => setLoading(false));
   }, []);
 
-  if (!perms) return <LoadingSkeleton rows={3} />;
+  useEffect(() => {
+    loadPerms();
+  }, [loadPerms]);
+
+  if (loading) return <LoadingSkeleton rows={3} />;
+  if (loadError || !perms) return <ErrorBanner error={loadError} onRetry={loadPerms} />;
 
   const granted = [
     { key: 'manage_lessons', enabled: perms.manage_lessons === 1, labelAr: 'إدارة الدروس والمواد', labelEn: 'Manage Course Lessons', to: '/courses' },
@@ -682,3 +864,4 @@ export function TeachingAssistantDashboard() {
     </div>
   );
 }
+

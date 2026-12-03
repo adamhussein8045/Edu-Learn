@@ -79,6 +79,12 @@ values
 on conflict (term) do nothing;
 
 -- Global profanity filter platform settings
+create table if not exists public.platform_settings (
+  key text primary key,
+  value_json jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
 insert into public.platform_settings (key, value_json, updated_at)
 values
   ('profanity_filter_enabled', 'true'::jsonb, now()),

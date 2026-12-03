@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { initDatabase } from './db';
 import { createApiRouter } from './routes';
+import { globalErrorMiddleware } from './errorHandler';
 
 let initialized = false;
 
@@ -32,5 +33,6 @@ export function createExpressApp(): express.Express {
   }
 
   app.use('/api', createApiRouter());
+  app.use(globalErrorMiddleware);
   return app;
 }

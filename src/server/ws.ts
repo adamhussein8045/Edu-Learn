@@ -1,7 +1,7 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
-import { verifyAuthToken, loadUserById, checkRateLimit, createNotification } from './auth';
+import { verifyAuthToken, loadUserById, checkRateLimit, createNotification, resolveUserFromToken } from './auth';
 import { db } from './db';
 import { getSupabaseAdmin, isSupabaseServerEnabled } from './supabase';
 import { sanitizeUserContent } from './moderation';
@@ -60,30 +60,14 @@ function broadcastToRoom(
 }
 
 async function resolveSocketUser(token: string) {
-  const admin = getSupabaseAdmin();
-  if (admin) {
-    const { data, error } = await admin.auth.getUser(token);
-    if (error || !data?.user) return null;
-    const { data: profile } = await admin
-      .from('profiles')
-      .select('id, full_name, role, account_status, deleted_at')
-      .eq('id', data.user.id)
-      .maybeSingle();
-    if (!profile || profile.deleted_at || profile.account_status !== 'active') return null;
-    return {
-      id: profile.id as string,
-      fullName: profile.full_name as string,
-      role: profile.role as string,
-    };
+  const resolved = await resolveUserFromToken(token);
+  if (resolved.status !== 'ok' || resolved.user.accountStatus !== 'active') {
+    return null;
   }
-  const verified = verifyAuthToken(token);
-  if (!verified) return null;
-  const user = loadUserById(verified.sub);
-  if (!user || user.accountStatus !== 'active') return null;
   return {
-    id: user.id,
-    fullName: user.fullName,
-    role: user.role,
+    id: resolved.user.id,
+    fullName: resolved.user.fullName,
+    role: resolved.user.role,
   };
 }
 

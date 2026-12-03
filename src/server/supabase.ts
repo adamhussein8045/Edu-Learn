@@ -6,7 +6,6 @@ import { randomUUID } from 'node:crypto';
 export const MEDIA_BUCKET = 'edulearn-media';
 
 let adminClient: SupabaseClient | null = null;
-let anonClient: SupabaseClient | null = null;
 
 export function getSupabaseUrl(): string {
   return (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -38,16 +37,16 @@ export function getSupabaseAdmin(): SupabaseClient | null {
 }
 
 export function getSupabaseAnon(): SupabaseClient | null {
-  if (!getSupabaseUrl() || !getSupabaseAnonKey()) return null;
-  if (!anonClient) {
-    anonClient = createClient(getSupabaseUrl(), getSupabaseAnonKey(), {
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-      },
-    });
-  }
-  return anonClient;
+  const url = getSupabaseUrl();
+  const anonKey = getSupabaseAnonKey();
+  if (!url || !anonKey) return null;
+  return createClient(url, anonKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+      detectSessionInUrl: false,
+    },
+  });
 }
 
 let bucketChecked = false;

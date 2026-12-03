@@ -16,6 +16,8 @@ import { broadcastServerEvent } from '../ws';
 import { getDefaultPrivacySettings } from '../../shared/privacy';
 import { generateFriendshipCode, hashFriendshipCode } from '../../shared/friendshipCode';
 import { getActiveModerationConfig, invalidateModerationCache, sanitizeUserContent } from '../moderation';
+import { handleRouteError, logServerError, sendSmartError, sendZodValidationError } from '../errorHandler';
+import { isUuid } from '../../shared/authHelpers';
 
 export const governanceRouter = Router();
 
@@ -50,7 +52,11 @@ governanceRouter.post(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('notifications').update({ is_read: true }).eq('user_id', req.user!.id);
+      const { error } = await admin.from('notifications').update({ is_read: true }).eq('user_id', req.user!.id);
+      if (error) {
+        handleRouteError(res, 'notifications:markRead', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
     }
@@ -69,7 +75,7 @@ governanceRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Please complete all fields (message min 10 characters)' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const cleanName = (await sanitizeUserContent(parsed.data.name.trim())).cleanedText;
@@ -90,7 +96,7 @@ governanceRouter.post(
         created_at: now,
       });
       if (error) {
-        res.status(500).json({ error: error.message });
+        handleRouteError(res, 'contact:submit', error, 'DB_WRITE_FAILED');
         return;
       }
       broadcastServerEvent('admin:refresh', { type: 'ticket_created' }, ['admin', 'super_admin']);
@@ -253,68 +259,175 @@ governanceRouter.get(
 // ==========================================
 // PARENT DASHBOARD (LINKED CHILDREN ONLY)
 // ==========================================
-governanceRouter.get('/parent/children', requireAuth, requireRoles('parent', 'admin', 'super_admin'), (req: AuthedRequest, res) => {
-  if (isSupabaseServerEnabled()) {
-    res.json({ children: [] });
-    return;
-  }
-  const children = db
-    .prepare(
-      `SELECT u.id, u.full_name, u.email, u.account_type_label, u.xp_total, u.created_at,
-              pcl.guardian_consent_verified,
-              (SELECT COUNT(*) FROM enrollments e WHERE e.student_id = u.id) as enrolled_count,
-              (SELECT COUNT(*) FROM lesson_progress lp WHERE lp.student_id = u.id) as completed_lessons_count
-       FROM parent_child_links pcl
-       JOIN users u ON u.id = pcl.child_id
-       WHERE pcl.parent_id = ?`
-    )
-    .all(req.user!.id);
-  res.json({ children });
-});
+governanceRouter.get(
+  '/parent/children',
+  requireAuth,
+  requireRoles('parent', 'admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: links, error } = await admin
+        .from('parent_child_relationships')
+        .select('child_id, guardian_consent_verified, profiles:child_id(id, full_name, email, account_type_label, xp_total, created_at, deleted_at)')
+        .eq('parent_id', req.user!.id);
+      if (error) {
+        handleRouteError(res, 'parent:children:list', error, 'DB_READ_FAILED');
+        return;
+      }
+      const children = [];
+      for (const link of links || []) {
+        const child = (Array.isArray(link.profiles) ? link.profiles[0] : link.profiles) as Record<string, unknown> | null;
+        if (!child || child.deleted_at) continue;
+        const childId = String(child.id);
+        const [enrRes, progRes] = await Promise.all([
+          admin.from('enrollments').select('id', { count: 'exact', head: true }).eq('student_id', childId),
+          admin.from('lesson_progress').select('lesson_id', { count: 'exact', head: true }).eq('student_id', childId),
+        ]);
+        children.push({
+          id: childId,
+          full_name: child.full_name,
+          email: child.email,
+          account_type_label: child.account_type_label,
+          xp_total: child.xp_total || 0,
+          created_at: child.created_at,
+          guardian_consent_verified: link.guardian_consent_verified ? 1 : 0,
+          enrolled_count: enrRes.count || 0,
+          completed_lessons_count: progRes.count || 0,
+        });
+      }
+      res.json({ children });
+      return;
+    }
 
-governanceRouter.post('/parent/link-child', requireAuth, requireRoles('parent'), (req: AuthedRequest, res) => {
-  const schema = z.object({
-    childEmail: z.string().email(),
-    consentConfirmed: z.literal(true),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Valid child email and guardian consent confirmation are required' });
-    return;
-  }
-  const child = db
-    .prepare("SELECT id, role FROM users WHERE email = ? AND role = 'student' AND deleted_at IS NULL")
-    .get(parsed.data.childEmail.trim().toLowerCase()) as { id: string; role: string } | undefined;
-  if (!child) {
-    res.status(404).json({ error: 'No student account found with that email' });
-    return;
-  }
-  db.prepare(
-    'INSERT OR IGNORE INTO parent_child_links (id, parent_id, child_id, guardian_consent_verified, created_at) VALUES (?, ?, ?, 1, ?)'
-  ).run(randomUUID(), req.user!.id, child.id, new Date().toISOString());
+    const children = db
+      .prepare(
+        `SELECT u.id, u.full_name, u.email, u.account_type_label, u.xp_total, u.created_at,
+                pcl.guardian_consent_verified,
+                (SELECT COUNT(*) FROM enrollments e WHERE e.student_id = u.id) as enrolled_count,
+                (SELECT COUNT(*) FROM lesson_progress lp WHERE lp.student_id = u.id) as completed_lessons_count
+         FROM parent_child_links pcl
+         JOIN users u ON u.id = pcl.child_id
+         WHERE pcl.parent_id = ?`
+      )
+      .all(req.user!.id);
+    res.json({ children });
+  })
+);
 
-  recordAuditLog(req.user!.id, 'parent_linked_child', 'user', child.id);
-  res.status(201).json({ ok: true });
-});
+governanceRouter.post(
+  '/parent/link-child',
+  requireAuth,
+  requireRoles('parent'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      childEmail: z.string().email(),
+      consentConfirmed: z.literal(true),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendZodValidationError(res, parsed.error);
+      return;
+    }
+    const emailLower = parsed.data.childEmail.trim().toLowerCase();
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: child, error: findErr } = await admin
+        .from('profiles')
+        .select('id, role')
+        .eq('email', emailLower)
+        .eq('role', 'student')
+        .is('deleted_at', null)
+        .maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'parent:linkChild:find', findErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!child) {
+        sendSmartError(res, 404, 'NOT_FOUND', {
+          overrideAr: 'لم يتم العثور على حساب طالب مسجّل بهذا البريد الإلكتروني.',
+          overrideEn: 'No student account was found with that email address.',
+        });
+        return;
+      }
+      const { error: insErr } = await admin.from('parent_child_relationships').upsert(
+        {
+          id: randomUUID(),
+          parent_id: req.user!.id,
+          child_id: child.id,
+          guardian_consent_verified: true,
+          created_at: now,
+        },
+        { onConflict: 'parent_id,child_id' }
+      );
+      if (insErr) {
+        handleRouteError(res, 'parent:linkChild:upsert', insErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      recordAuditLog(req.user!.id, 'parent_linked_child', 'user', child.id);
+      res.status(201).json({ ok: true });
+      return;
+    }
+
+    const child = db
+      .prepare("SELECT id, role FROM users WHERE email = ? AND role = 'student' AND deleted_at IS NULL")
+      .get(emailLower) as { id: string; role: string } | undefined;
+    if (!child) {
+      sendSmartError(res, 404, 'NOT_FOUND', {
+        overrideAr: 'لم يتم العثور على حساب طالب مسجّل بهذا البريد الإلكتروني.',
+        overrideEn: 'No student account was found with that email address.',
+      });
+      return;
+    }
+    db.prepare(
+      'INSERT OR IGNORE INTO parent_child_links (id, parent_id, child_id, guardian_consent_verified, created_at) VALUES (?, ?, ?, 1, ?)'
+    ).run(randomUUID(), req.user!.id, child.id, now);
+
+    recordAuditLog(req.user!.id, 'parent_linked_child', 'user', child.id);
+    res.status(201).json({ ok: true });
+  })
+);
 
 // ==========================================
 // TEACHING ASSISTANT ASSIGNED PERMISSIONS
 // ==========================================
-governanceRouter.get('/ta/my-permissions', requireAuth, requireRoles('teaching_assistant', 'admin', 'super_admin'), (req: AuthedRequest, res) => {
-  if (isSupabaseServerEnabled()) {
-    res.json({
-      permissions: { manage_lessons: 0, grade_assignments: 0, moderate_comments: 0, manage_live_attendance: 0 },
-    });
-    return;
-  }
-  const perms = db.prepare('SELECT * FROM ta_permissions WHERE user_id = ?').get(req.user!.id) || {
-    manage_lessons: 0,
-    grade_assignments: 0,
-    moderate_comments: 0,
-    manage_live_attendance: 0,
-  };
-  res.json({ permissions: perms });
-});
+governanceRouter.get(
+  '/ta/my-permissions',
+  requireAuth,
+  requireRoles('teaching_assistant', 'admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: perms, error } = await admin
+        .from('role_permissions')
+        .select('*')
+        .eq('user_id', req.user!.id)
+        .maybeSingle();
+      if (error) {
+        handleRouteError(res, 'ta:myPermissions', error, 'DB_READ_FAILED');
+        return;
+      }
+      res.json({
+        permissions: perms
+          ? {
+              manage_lessons: perms.manage_lessons ? 1 : 0,
+              grade_assignments: perms.grade_assignments ? 1 : 0,
+              moderate_comments: perms.moderate_comments ? 1 : 0,
+              manage_live_attendance: perms.manage_live_attendance ? 1 : 0,
+            }
+          : { manage_lessons: 0, grade_assignments: 0, moderate_comments: 0, manage_live_attendance: 0 },
+      });
+      return;
+    }
+    const perms = db.prepare('SELECT * FROM ta_permissions WHERE user_id = ?').get(req.user!.id) || {
+      manage_lessons: 0,
+      grade_assignments: 0,
+      moderate_comments: 0,
+      manage_live_attendance: 0,
+    };
+    res.json({ permissions: perms });
+  })
+);
 
 // ==========================================
 // ADMIN DASHBOARD ROUTES
@@ -326,7 +439,7 @@ governanceRouter.get(
   asyncHandler(async (_req, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      const [usersRes, pendingTeachersRes, coursesRes, categoriesRes, reportsRes, ticketsRes, dictRes] = await Promise.all([
+      const [usersRes, pendingTeachersRes, coursesRes, categoriesRes, reportsRes, ticketsRes, dictRes, taPermsRes] = await Promise.all([
         admin
           .from('profiles')
           .select('id, email, full_name, role, account_type_label, teacher_status, account_status, xp_total, is_online, last_seen_at, last_sign_in_at, created_at')
@@ -347,7 +460,33 @@ governanceRouter.get(
         admin.from('moderation_reports').select('*, profiles:reporter_id(full_name)').order('created_at', { ascending: false }),
         admin.from('support_tickets').select('*').order('created_at', { ascending: false }),
         admin.from('moderation_dictionary').select('*').order('created_at', { ascending: false }),
+        admin.from('role_permissions').select('*'),
       ]);
+
+      const firstErr = usersRes.error || coursesRes.error || categoriesRes.error || reportsRes.error || ticketsRes.error;
+      if (firstErr) {
+        handleRouteError(res, 'admin:overview', firstErr, 'DB_READ_FAILED');
+        return;
+      }
+
+      const taPermByUser = new Map<string, Record<string, unknown>>();
+      for (const p of taPermsRes.data || []) {
+        taPermByUser.set(String(p.user_id), p as Record<string, unknown>);
+      }
+      const taAccounts = (usersRes.data || [])
+        .filter((u: Record<string, unknown>) => u.role === 'teaching_assistant')
+        .map((u: Record<string, unknown>) => {
+          const tp = taPermByUser.get(String(u.id));
+          return {
+            id: u.id,
+            full_name: u.full_name,
+            email: u.email,
+            manage_lessons: tp?.manage_lessons ? 1 : 0,
+            grade_assignments: tp?.grade_assignments ? 1 : 0,
+            moderate_comments: tp?.moderate_comments ? 1 : 0,
+            manage_live_attendance: tp?.manage_live_attendance ? 1 : 0,
+          };
+        });
 
       res.json({
         users: usersRes.data || [],
@@ -363,7 +502,7 @@ governanceRouter.get(
         })),
         tickets: ticketsRes.data || [],
         dictionary: dictRes.data || [],
-        taAccounts: [],
+        taAccounts,
       });
       return;
     }
@@ -424,17 +563,25 @@ governanceRouter.post(
     const schema = z.object({ status: z.enum(['approved', 'rejected']) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid status' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('profiles')
         .update({ teacher_status: parsed.data.status, updated_at: now })
         .eq('id', req.params.id)
         .eq('role', 'teacher');
+      if (error) {
+        handleRouteError(res, 'admin:teachers:decision', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE users SET teacher_status = ?, updated_at = ? WHERE id = ? AND role = ?').run(
         parsed.data.status,
@@ -467,14 +614,18 @@ governanceRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid course review decision' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const isPublished = parsed.data.status === 'approved';
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin
         .from('courses')
         .update({
           status: parsed.data.status,
@@ -483,6 +634,10 @@ governanceRouter.post(
           updated_at: now,
         })
         .eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'admin:courses:decision', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE courses SET status = ?, is_published = ?, rejection_reason = ?, updated_at = ? WHERE id = ?').run(
         parsed.data.status,
@@ -510,7 +665,7 @@ governanceRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid category input (slug lowercase letters/numbers/hyphens)' });
+      sendZodValidationError(res, parsed.error, 'INVALID_SLUG');
       return;
     }
     const admin = getSupabaseAdmin();
@@ -527,7 +682,7 @@ governanceRouter.post(
         .select('id')
         .single();
       if (error) {
-        res.status(400).json({ error: error.message });
+        handleRouteError(res, 'admin:categories:create', error, 'DB_WRITE_FAILED');
         return;
       }
       recordAuditLog(req.user!.id, 'category_created', 'category', data.id);
@@ -574,7 +729,7 @@ governanceRouter.put(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid moderation settings' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
@@ -585,7 +740,11 @@ governanceRouter.put(
 
     for (const [k, v] of pairs) {
       if (admin) {
-        await admin.from('platform_settings').upsert({ key: k, value_json: v, updated_at: now });
+        const { error } = await admin.from('platform_settings').upsert({ key: k, value_json: v, updated_at: now }, { onConflict: 'key' });
+        if (error) {
+          handleRouteError(res, 'admin:moderation:settings', error, 'DB_WRITE_FAILED');
+          return;
+        }
       } else {
         db.prepare(
           'INSERT INTO platform_settings (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at'
@@ -606,7 +765,7 @@ governanceRouter.post(
     const schema = z.object({ text: z.string().max(1000) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Text is required' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const result = await sanitizeUserContent(parsed.data.text);
@@ -627,7 +786,7 @@ governanceRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid moderation term' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const id = randomUUID();
@@ -635,7 +794,7 @@ governanceRouter.post(
     const cleanTerm = parsed.data.term.trim();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('moderation_dictionary').upsert(
+      const { error } = await admin.from('moderation_dictionary').upsert(
         {
           id,
           term: cleanTerm,
@@ -646,6 +805,10 @@ governanceRouter.post(
         },
         { onConflict: 'term' }
       );
+      if (error) {
+        handleRouteError(res, 'admin:moderation:dictionary:create', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(
         'INSERT OR IGNORE INTO moderation_dictionary (id, term, language, severity, is_active, created_at) VALUES (?, ?, ?, ?, ?, ?)'
@@ -673,17 +836,25 @@ governanceRouter.patch(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid term update payload' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const admin = getSupabaseAdmin();
     if (admin) {
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
       const updates: Record<string, unknown> = {};
       if (parsed.data.term !== undefined) updates.term = parsed.data.term.trim();
       if (parsed.data.language !== undefined) updates.language = parsed.data.language;
       if (parsed.data.severity !== undefined) updates.severity = parsed.data.severity;
       if (parsed.data.isActive !== undefined) updates.is_active = parsed.data.isActive;
-      await admin.from('moderation_dictionary').update(updates).eq('id', req.params.id);
+      const { error } = await admin.from('moderation_dictionary').update(updates).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'admin:moderation:dictionary:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare(`
         UPDATE moderation_dictionary SET
@@ -713,7 +884,15 @@ governanceRouter.delete(
   asyncHandler(async (req: AuthedRequest, res) => {
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('moderation_dictionary').delete().eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('moderation_dictionary').delete().eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'admin:moderation:dictionary:delete', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('DELETE FROM moderation_dictionary WHERE id = ?').run(req.params.id);
     }
@@ -731,12 +910,20 @@ governanceRouter.patch(
     const schema = z.object({ status: z.enum(['reviewed', 'resolved', 'dismissed']) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid report status' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('moderation_reports').update({ status: parsed.data.status, reviewed_by: req.user!.id }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('moderation_reports').update({ status: parsed.data.status, reviewed_by: req.user!.id }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'admin:reports:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE moderation_reports SET status = ?, reviewed_by = ? WHERE id = ?').run(
         parsed.data.status,
@@ -757,12 +944,20 @@ governanceRouter.patch(
     const schema = z.object({ status: z.enum(['open', 'in_progress', 'resolved', 'closed']) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid ticket status' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin.from('support_tickets').update({ status: parsed.data.status }).eq('id', req.params.id);
+      if (!isUuid(req.params.id)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('support_tickets').update({ status: parsed.data.status }).eq('id', req.params.id);
+      if (error) {
+        handleRouteError(res, 'admin:tickets:update', error, 'DB_WRITE_FAILED');
+        return;
+      }
     } else {
       db.prepare('UPDATE support_tickets SET status = ? WHERE id = ?').run(parsed.data.status, req.params.id);
     }
@@ -770,125 +965,285 @@ governanceRouter.patch(
   })
 );
 
-governanceRouter.put('/admin/ta/:userId/permissions', requireAuth, requireRoles('admin', 'super_admin'), (req: AuthedRequest, res) => {
-  const schema = z.object({
-    manageLessons: z.boolean(),
-    gradeAssignments: z.boolean(),
-    moderateComments: z.boolean(),
-    manageLiveAttendance: z.boolean(),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid permissions payload' });
-    return;
-  }
-  const now = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO ta_permissions (user_id, assigned_by, manage_lessons, grade_assignments, moderate_comments, manage_live_attendance, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET
-      assigned_by = excluded.assigned_by,
-      manage_lessons = excluded.manage_lessons,
-      grade_assignments = excluded.grade_assignments,
-      moderate_comments = excluded.moderate_comments,
-      manage_live_attendance = excluded.manage_live_attendance,
-      updated_at = excluded.updated_at
-  `).run(
-    req.params.userId,
-    req.user!.id,
-    parsed.data.manageLessons ? 1 : 0,
-    parsed.data.gradeAssignments ? 1 : 0,
-    parsed.data.moderateComments ? 1 : 0,
-    parsed.data.manageLiveAttendance ? 1 : 0,
-    now
-  );
-  recordAuditLog(req.user!.id, 'ta_permissions_updated', 'user', req.params.userId, parsed.data);
-  res.json({ ok: true });
-});
+governanceRouter.put(
+  '/admin/ta/:userId/permissions',
+  requireAuth,
+  requireRoles('admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      manageLessons: z.boolean(),
+      gradeAssignments: z.boolean(),
+      moderateComments: z.boolean(),
+      manageLiveAttendance: z.boolean(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendZodValidationError(res, parsed.error);
+      return;
+    }
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      if (!isUuid(req.params.userId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error } = await admin.from('role_permissions').upsert(
+        {
+          id: randomUUID(),
+          user_id: req.params.userId,
+          assigned_by: req.user!.id,
+          manage_lessons: parsed.data.manageLessons,
+          grade_assignments: parsed.data.gradeAssignments,
+          moderate_comments: parsed.data.moderateComments,
+          manage_live_attendance: parsed.data.manageLiveAttendance,
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (error) {
+        handleRouteError(res, 'admin:ta:permissions', error, 'DB_WRITE_FAILED');
+        return;
+      }
+      recordAuditLog(req.user!.id, 'ta_permissions_updated', 'user', req.params.userId, parsed.data);
+      res.json({ ok: true });
+      return;
+    }
+    db.prepare(`
+      INSERT INTO ta_permissions (user_id, assigned_by, manage_lessons, grade_assignments, moderate_comments, manage_live_attendance, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        assigned_by = excluded.assigned_by,
+        manage_lessons = excluded.manage_lessons,
+        grade_assignments = excluded.grade_assignments,
+        moderate_comments = excluded.moderate_comments,
+        manage_live_attendance = excluded.manage_live_attendance,
+        updated_at = excluded.updated_at
+    `).run(
+      req.params.userId,
+      req.user!.id,
+      parsed.data.manageLessons ? 1 : 0,
+      parsed.data.gradeAssignments ? 1 : 0,
+      parsed.data.moderateComments ? 1 : 0,
+      parsed.data.manageLiveAttendance ? 1 : 0,
+      now
+    );
+    recordAuditLog(req.user!.id, 'ta_permissions_updated', 'user', req.params.userId, parsed.data);
+    res.json({ ok: true });
+  })
+);
 
 // ==========================================
 // LEGACY CMS COMPATIBILITY ROUTES
 // ==========================================
-governanceRouter.get('/admin/cms', requireAuth, requireRoles('admin', 'super_admin'), (_req, res) => {
-  if (isSupabaseServerEnabled()) {
-    res.json({ pages: [], revisions: [] });
-    return;
-  }
-  const pages = db.prepare('SELECT * FROM cms_pages').all();
-  const revisions = db
-    .prepare(
-      `SELECT r.*, u.full_name as editor_name
-       FROM cms_revisions r LEFT JOIN users u ON u.id = r.edited_by
-       ORDER BY r.created_at DESC LIMIT 30`
-    )
-    .all();
-  res.json({ pages, revisions });
-});
+governanceRouter.get(
+  '/admin/cms',
+  requireAuth,
+  requireRoles('admin', 'super_admin'),
+  asyncHandler(async (_req, res) => {
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const [pagesRes, revRes] = await Promise.all([
+        admin.from('cms_pages').select('*'),
+        admin.from('cms_revisions').select('*, profiles:edited_by(full_name)').order('created_at', { ascending: false }).limit(30),
+      ]);
+      const firstErr = pagesRes.error || revRes.error;
+      if (firstErr) {
+        handleRouteError(res, 'admin:cms:get', firstErr, 'DB_READ_FAILED');
+        return;
+      }
+      res.json({
+        pages: pagesRes.data || [],
+        revisions: (revRes.data || []).map((r: Record<string, unknown>) => ({
+          ...r,
+          editor_name: (r.profiles as { full_name?: string } | null)?.full_name || null,
+        })),
+      });
+      return;
+    }
+    const pages = db.prepare('SELECT * FROM cms_pages').all();
+    const revisions = db
+      .prepare(
+        `SELECT r.*, u.full_name as editor_name
+         FROM cms_revisions r LEFT JOIN users u ON u.id = r.edited_by
+         ORDER BY r.created_at DESC LIMIT 30`
+      )
+      .all();
+    res.json({ pages, revisions });
+  })
+);
 
-governanceRouter.put('/admin/cms/:slug/draft', requireAuth, requireRoles('admin', 'super_admin'), (req: AuthedRequest, res) => {
-  const schema = z.object({ content: z.record(z.string(), z.unknown()) });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid CMS JSON object' });
-    return;
-  }
-  const jsonStr = JSON.stringify(parsed.data.content);
-  const now = new Date().toISOString();
-  db.prepare("UPDATE cms_pages SET status = 'draft', draft_content_json = ?, updated_at = ? WHERE slug = ?").run(
-    jsonStr,
-    now,
-    req.params.slug
-  );
-  res.json({ ok: true });
-});
-
-governanceRouter.post('/admin/cms/:slug/publish', requireAuth, requireRoles('admin', 'super_admin'), (req: AuthedRequest, res) => {
-  const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(req.params.slug) as
-    | { slug: string; draft_content_json: string; published_content_json: string }
-    | undefined;
-  if (!page) {
-    res.status(404).json({ error: 'CMS page not found' });
-    return;
-  }
-  const now = new Date().toISOString();
-  const tx = db.transaction(() => {
-    db.prepare('INSERT INTO cms_revisions (id, slug, content_json, edited_by, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      randomUUID(),
-      page.slug,
-      page.published_content_json,
-      req.user!.id,
-      now
-    );
-    db.prepare("UPDATE cms_pages SET status = 'published', published_content_json = draft_content_json, updated_at = ? WHERE slug = ?").run(
+governanceRouter.put(
+  '/admin/cms/:slug/draft',
+  requireAuth,
+  requireRoles('admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const schema = z.object({ content: z.record(z.string(), z.unknown()) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendZodValidationError(res, parsed.error, 'INVALID_JSON');
+      return;
+    }
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { error } = await admin.from('cms_pages').upsert(
+        {
+          slug: req.params.slug,
+          status: 'draft',
+          draft_content_json: parsed.data.content,
+          published_content_json: parsed.data.content,
+          updated_at: now,
+        },
+        { onConflict: 'slug' }
+      );
+      if (error) {
+        handleRouteError(res, 'admin:cms:saveDraft', error, 'DB_WRITE_FAILED');
+        return;
+      }
+      res.json({ ok: true });
+      return;
+    }
+    const jsonStr = JSON.stringify(parsed.data.content);
+    db.prepare("UPDATE cms_pages SET status = 'draft', draft_content_json = ?, updated_at = ? WHERE slug = ?").run(
+      jsonStr,
       now,
-      page.slug
+      req.params.slug
     );
-  });
-  tx();
-  recordAuditLog(req.user!.id, 'cms_published', 'cms_page', page.slug);
-  broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
-  res.json({ ok: true });
-});
+    res.json({ ok: true });
+  })
+);
 
-governanceRouter.post('/admin/cms/:slug/rollback/:revisionId', requireAuth, requireRoles('admin', 'super_admin'), (req: AuthedRequest, res) => {
-  const rev = db
-    .prepare('SELECT * FROM cms_revisions WHERE id = ? AND slug = ?')
-    .get(req.params.revisionId, req.params.slug) as { content_json: string } | undefined;
-  if (!rev) {
-    res.status(404).json({ error: 'Revision not found' });
-    return;
-  }
-  const now = new Date().toISOString();
-  db.prepare("UPDATE cms_pages SET status = 'published', draft_content_json = ?, published_content_json = ?, updated_at = ? WHERE slug = ?").run(
-    rev.content_json,
-    rev.content_json,
-    now,
-    req.params.slug
-  );
-  recordAuditLog(req.user!.id, 'cms_rollback', 'cms_page', req.params.slug, { revisionId: req.params.revisionId });
-  broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
-  res.json({ ok: true });
-});
+governanceRouter.post(
+  '/admin/cms/:slug/publish',
+  requireAuth,
+  requireRoles('admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      const { data: page, error: findErr } = await admin.from('cms_pages').select('*').eq('slug', req.params.slug).maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'admin:cms:findPublish', findErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!page) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error: revErr } = await admin.from('cms_revisions').insert({
+        id: randomUUID(),
+        slug: page.slug,
+        content_json: page.published_content_json,
+        edited_by: req.user!.id,
+        created_at: now,
+      });
+      if (revErr) {
+        handleRouteError(res, 'admin:cms:insertRevision', revErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: pubErr } = await admin
+        .from('cms_pages')
+        .update({ status: 'published', published_content_json: page.draft_content_json, updated_at: now })
+        .eq('slug', page.slug);
+      if (pubErr) {
+        handleRouteError(res, 'admin:cms:publish', pubErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      recordAuditLog(req.user!.id, 'cms_published', 'cms_page', page.slug);
+      broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
+      res.json({ ok: true });
+      return;
+    }
+    const page = db.prepare('SELECT * FROM cms_pages WHERE slug = ?').get(req.params.slug) as
+      | { slug: string; draft_content_json: string; published_content_json: string }
+      | undefined;
+    if (!page) {
+      sendSmartError(res, 404, 'NOT_FOUND');
+      return;
+    }
+    const tx = db.transaction(() => {
+      db.prepare('INSERT INTO cms_revisions (id, slug, content_json, edited_by, created_at) VALUES (?, ?, ?, ?, ?)').run(
+        randomUUID(),
+        page.slug,
+        page.published_content_json,
+        req.user!.id,
+        now
+      );
+      db.prepare("UPDATE cms_pages SET status = 'published', published_content_json = draft_content_json, updated_at = ? WHERE slug = ?").run(
+        now,
+        page.slug
+      );
+    });
+    tx();
+    recordAuditLog(req.user!.id, 'cms_published', 'cms_page', page.slug);
+    broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
+    res.json({ ok: true });
+  })
+);
+
+governanceRouter.post(
+  '/admin/cms/:slug/rollback/:revisionId',
+  requireAuth,
+  requireRoles('admin', 'super_admin'),
+  asyncHandler(async (req: AuthedRequest, res) => {
+    const now = new Date().toISOString();
+    const admin = getSupabaseAdmin();
+    if (admin) {
+      if (!isUuid(req.params.revisionId)) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { data: rev, error: findErr } = await admin
+        .from('cms_revisions')
+        .select('*')
+        .eq('id', req.params.revisionId)
+        .eq('slug', req.params.slug)
+        .maybeSingle();
+      if (findErr) {
+        handleRouteError(res, 'admin:cms:findRollback', findErr, 'DB_READ_FAILED');
+        return;
+      }
+      if (!rev) {
+        sendSmartError(res, 404, 'NOT_FOUND');
+        return;
+      }
+      const { error: updErr } = await admin
+        .from('cms_pages')
+        .update({
+          status: 'published',
+          draft_content_json: rev.content_json,
+          published_content_json: rev.content_json,
+          updated_at: now,
+        })
+        .eq('slug', req.params.slug);
+      if (updErr) {
+        handleRouteError(res, 'admin:cms:rollback', updErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      recordAuditLog(req.user!.id, 'cms_rollback', 'cms_page', req.params.slug, { revisionId: req.params.revisionId });
+      broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
+      res.json({ ok: true });
+      return;
+    }
+    const rev = db
+      .prepare('SELECT * FROM cms_revisions WHERE id = ? AND slug = ?')
+      .get(req.params.revisionId, req.params.slug) as { content_json: string } | undefined;
+    if (!rev) {
+      sendSmartError(res, 404, 'NOT_FOUND');
+      return;
+    }
+    db.prepare("UPDATE cms_pages SET status = 'published', draft_content_json = ?, published_content_json = ?, updated_at = ? WHERE slug = ?").run(
+      rev.content_json,
+      rev.content_json,
+      now,
+      req.params.slug
+    );
+    recordAuditLog(req.user!.id, 'cms_rollback', 'cms_page', req.params.slug, { revisionId: req.params.revisionId });
+    broadcastServerEvent('cms:updated', { type: 'legacy_cms' });
+    res.json({ ok: true });
+  })
+);
 
 // ==========================================
 // SUPER ADMIN EXCLUSIVE GOVERNANCE
@@ -914,6 +1269,11 @@ governanceRouter.get(
           .order('created_at', { ascending: false })
           .limit(100),
       ]);
+      const overviewErr = adminsRes.error || settingsRes.error || logsRes.error;
+      if (overviewErr) {
+        handleRouteError(res, 'superAdmin:overview', overviewErr, 'DB_READ_FAILED');
+        return;
+      }
       res.json({
         admins: adminsRes.data || [],
         settings: settingsRes.data || [],
@@ -952,7 +1312,7 @@ governanceRouter.post(
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid admin details' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const emailLower = parsed.data.email.trim().toLowerCase();
@@ -968,13 +1328,21 @@ governanceRouter.post(
         user_metadata: { full_name: fullName },
       });
       if (createErr || !created.user) {
-        res.status(400).json({ error: createErr?.message || 'Unable to create admin' });
+        handleRouteError(res, 'superAdmin:createAdmin', createErr || new Error('Unable to create admin'), 'DB_WRITE_FAILED');
         return;
       }
       const id = created.user.id;
+      const rollbackAuthUser = async () => {
+        try {
+          await admin.auth.admin.deleteUser(id);
+        } catch (rollbackErr) {
+          logServerError('superAdmin:createAdmin:rollback', rollbackErr, undefined, 'warn');
+        }
+      };
+
       const priv = getDefaultPrivacySettings(id, 'other_professional');
       const code = generateFriendshipCode();
-      await admin.from('profiles').insert({
+      const { error: profErr } = await admin.from('profiles').insert({
         id,
         email: emailLower,
         full_name: fullName,
@@ -990,25 +1358,53 @@ governanceRouter.post(
         created_at: now,
         updated_at: now,
       });
-      await admin.from('user_roles').upsert({ user_id: id, role: 'admin', assigned_by: req.user!.id });
-      await admin.from('privacy_settings').upsert({
-        user_id: id,
-        profile_photo_visibility: priv.profilePhotoVisibility,
-        biography_visibility: priv.biographyVisibility,
-        friends_list_visibility: priv.friendsListVisibility,
-        account_type_visibility: priv.accountTypeVisibility,
-        online_status_visibility: priv.onlineStatusVisibility,
-        last_seen_visibility: priv.lastSeenVisibility,
-        discoverability: priv.discoverability,
-        friend_request_policy: priv.friendRequestPolicy,
-        updated_at: now,
-      });
-      await admin.from('friendship_codes').upsert({
-        user_id: id,
-        code_encrypted_or_owner_only: code,
-        code_hash: hashFriendshipCode(code),
-        rotated_at: now,
-      });
+      if (profErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:createAdmin:insertProfile', profErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: roleErr } = await admin
+        .from('user_roles')
+        .upsert({ user_id: id, role: 'admin', assigned_by: req.user!.id }, { onConflict: 'user_id,role' });
+      if (roleErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:createAdmin:upsertRole', roleErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: privErr } = await admin.from('privacy_settings').upsert(
+        {
+          user_id: id,
+          profile_photo_visibility: priv.profilePhotoVisibility,
+          biography_visibility: priv.biographyVisibility,
+          friends_list_visibility: priv.friendsListVisibility,
+          account_type_visibility: priv.accountTypeVisibility,
+          online_status_visibility: priv.onlineStatusVisibility,
+          last_seen_visibility: priv.lastSeenVisibility,
+          discoverability: priv.discoverability,
+          friend_request_policy: priv.friendRequestPolicy,
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (privErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:createAdmin:upsertPrivacy', privErr, 'DB_WRITE_FAILED');
+        return;
+      }
+      const { error: codeErr } = await admin.from('friendship_codes').upsert(
+        {
+          user_id: id,
+          code_encrypted_or_owner_only: code,
+          code_hash: hashFriendshipCode(code),
+          rotated_at: now,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (codeErr) {
+        await rollbackAuthUser();
+        handleRouteError(res, 'superAdmin:createAdmin:upsertCode', codeErr, 'DB_WRITE_FAILED');
+        return;
+      }
       recordAuditLog(req.user!.id, 'super_admin_created_admin', 'user', id, { email: emailLower });
       broadcastServerEvent('admin:refresh', { type: 'admin_created' }, ['admin', 'super_admin']);
       res.status(201).json({ id, email: emailLower });
@@ -1016,7 +1412,7 @@ governanceRouter.post(
     }
 
     if (db.prepare('SELECT id FROM users WHERE email = ?').get(emailLower)) {
-      res.status(409).json({ error: 'Email already exists' });
+      sendSmartError(res, 409, 'EMAIL_ALREADY_EXISTS');
       return;
     }
     const id = randomUUID();
@@ -1065,17 +1461,28 @@ governanceRouter.put(
     const schema = z.object({ value: z.unknown() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid setting value' });
+      sendZodValidationError(res, parsed.error);
       return;
     }
     const now = new Date().toISOString();
     const admin = getSupabaseAdmin();
     if (admin) {
-      await admin
+      const { error } = await admin
         .from('platform_settings')
-        .upsert({ key: req.params.key, value_json: parsed.data.value, updated_at: now });
+        .upsert({ key: req.params.key, value_json: parsed.data.value, updated_at: now }, { onConflict: 'key' });
+      if (error) {
+        handleRouteError(res, 'superAdmin:settings:upsert', error, 'DB_WRITE_FAILED');
+        return;
+      }
       if (req.params.key === 'registration_enabled') {
-        await admin.from('site_settings').update({ registration_enabled: Boolean(parsed.data.value), updated_at: now }).eq('id', 'default');
+        const { error: siteErr } = await admin
+          .from('site_settings')
+          .update({ registration_enabled: Boolean(parsed.data.value), updated_at: now })
+          .eq('id', 'default');
+        if (siteErr) {
+          handleRouteError(res, 'superAdmin:settings:syncSite', siteErr, 'DB_WRITE_FAILED');
+          return;
+        }
       }
     } else {
       db.prepare(

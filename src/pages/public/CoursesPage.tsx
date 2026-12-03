@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Search, Star } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { apiFetch } from '../../lib/api';
-import { EmptyState, LoadingSkeleton } from '../../components/common/States';
+import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/common/States';
 import { SuperAdminEditShortcut } from '../../components/common/ConfirmDialog';
 
 interface CategoryRow {
@@ -37,6 +37,7 @@ export function CoursesPage() {
   const [category, setCategory] = useState('');
   const [difficulty, setDifficulty] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   useEffect(() => {
     apiFetch<{ categories: CategoryRow[] }>('/api/categories')
@@ -44,8 +45,9 @@ export function CoursesPage() {
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
+  const loadCourses = useCallback(() => {
     setLoading(true);
+    setLoadError(null);
     const params = new URLSearchParams();
     if (q.trim()) params.set('q', q.trim());
     if (category) params.set('category', category);
@@ -53,9 +55,16 @@ export function CoursesPage() {
 
     apiFetch<{ courses: CourseRow[] }>(`/api/courses?${params.toString()}`)
       .then((res) => setCourses(res.courses))
-      .catch(() => setCourses([]))
+      .catch((err) => {
+        setCourses([]);
+        setLoadError(err);
+      })
       .finally(() => setLoading(false));
   }, [q, category, difficulty]);
+
+  useEffect(() => {
+    loadCourses();
+  }, [loadCourses]);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 space-y-8">
@@ -117,6 +126,8 @@ export function CoursesPage() {
 
       {loading ? (
         <LoadingSkeleton rows={4} />
+      ) : loadError ? (
+        <ErrorBanner error={loadError} onRetry={loadCourses} />
       ) : courses.length === 0 ? (
         <EmptyState
           title={t.common.empty}
